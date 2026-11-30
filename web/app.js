@@ -1,0 +1,700 @@
+/* Bug Repair Agent 前端：会话列表 / 对话 / 上下文占用 / 成本 */
+(() => {
+  'use strict';
+
+  const $ = (id) => document.getElementById(id);
+  const app = $('app');
+  const input = $('input');
+  const sendBtn = $('sendBtn');
+  const messagesEl = $('messages');
+  const threadEl = $('thread');
+  const convList = $('convList');
+  const expandBtn = $('expandBtn');
+  const panel = $('panel');
+  const panelBody = $('panelBody');
+  const ctxPill = $('ctxPill');
+  const ctxText = $('ctxText');
+  const toastEl = $('toast');
+
+  const BUG_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="13.2" rx="5.4" ry="6.4"></ellipse><path d="M12 7v12.4"></path><path d="M6.7 9.6 3.6 8.1M6.5 13.1H3.2M6.8 16.6 3.9 18.1M17.3 9.6l3.1-1.5M17.5 13.1h3.3M17.2 16.6l2.9 1.5"></path><path d="M9.6 5.6 8.1 3.3M14.4 5.6l1.5-2.3"></path></svg>`;
+
+  const CATEGORY_LABELS = {
+    system_prompt: '系统提示词',
+    system_tools: '系统工具',
+    mcp_tools: 'MCP 工具',
+    mcp_instructions: 'MCP 说明',
+    deferred_mcp_tools: '延迟 MCP 工具',
+    deferred_system_tools: '延迟系统工具',
+    agents: '子代理',
+    memory_files: '记忆文件',
+    skills: '技能',
+    slash_commands: '斜杠命令',
+    messages: '对话消息',
+    autocompact_buffer: '自动压缩预留',
+    compact_buffer: '输出预留',
+    free_space: '剩余空间',
+  };
+
+  const METHOD_LABELS = { exact_count: '精确', api_usage: '锚点', local_estimate: '估算', config: '配置' };
+  const VISIBLE_ALWAYS = ['messages', 'autocompact_buffer', 'compact_buffer', 'free_space'];
+
+  const state = {
+    sessionId: null,
+    sessions: [],
+    messages: [],
+    usage: null,
+    cost: null,
+    sending: false,
+    counting: false,
+    expanded: false,
+    panelOpen: false,
+  };
+
+  /* ---------------------------------------------------------------- 工具 */
+
+  function newId() {
+    if (window.crypto && typeof window.crypto.randomUUID === 'function') return window.crypto.randomUUID();
+    return 's-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  }
+
+  function escapeHtml(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    }[ch]));
+  }
+
+  function fmt(n) {
+    if (n == null || Number.isNaN(Number(n))) return '—';
+    return Number(n).toLocaleString('zh-CN');
+  }
+
+  function fmtWindow(n) {
+    if (n == null) return '未知';
+    if (n >= 1_000_000) return `${Math.round((n / 1_000_000) * 10) / 10}M`;
+    if (n >= 1_000) return `${Math.round(n / 1000)}K`;
+    return String(n);
+  }
+
+  function money(v) {
+    if (v == null) return '—';
+    const n = Number(v);
+    if (!Number.isFinite(n)) return '—';
+    if (n === 0) return '¥0';
+    const s = n.toFixed(6).replace(/0+$/, '').replace(/\.$/, '');
+    return '¥' + s;
+  }
+
+  function relTime(iso) {
+    const t = new Date(iso).getTime();
+    if (!Number.isFinite(t)) return '';
+    const diff = Math.max(0, Date.now() - t) / 1000;
+    if (diff < 60) return '刚刚';
+    if (diff < 3600) return `${Math.floor(diff / 60)} 分钟`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)} 小时`;
+    if (diff < 86400 * 30) return `${Math.floor(diff / 86400)} 天`;
+    if (diff < 86400 * 365) return `${Math.floor(diff / 86400 / 30)} 个月`;
+    return `${Math.floor(diff / 86400 / 365)} 年`;
+  }
+
+  function toast(message) {
+    toastEl.textContent = message;
+    toastEl.hidden = false;
+    requestAnimationFrame(() => toastEl.classList.add('is-show'));
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => {
+      toastEl.classList.remove('is-show');
+      setTimeout(() => { toastEl.hidden = true; }, 200);
+    }, 2600);
+  }
+
+  async function api(path, options = {}) {
+    const res = await fetch(path, {
+      headers: { 'Content-Type': 'application/json' },
+      ...options,
+    });
+    if (!res.ok) {
+      let detail = '';
+      try { detail = await res.text(); } catch (_) { /* ignore */ }
+      throw new Error(`HTTP ${res.status}${detail ? ' · ' + detail.slice(0, 240) : ''}`);
+    }
+    return res.json();
+  }
+
+  /* ---------------------------------------------------------------- Markdown */
+
+  function inlineFmt(s) {
+    return s
+      .replace(/`([^`]+)`/g, '<code>$1</code>')
+      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer noopener">$1</a>');
+  }
+
+  function blocksToHtml(segment) {
+    const lines = segment.replace(/\r\n/g, '\n').split('\n');
+    const out = [];
+    let para = [];
+    let list = null;
+
+    const flushPara = () => {
+      if (para.length) { out.push(`<p>${inlineFmt(para.join('<br>'))}</p>`); para = []; }
+    };
+    const flushList = () => {
+      if (list) {
+        out.push(`<${list.tag}>${list.items.map((i) => `<li>${inlineFmt(i)}</li>`).join('')}</${list.tag}>`);
+        list = null;
+      }
+    };
+
+    for (const raw of lines) {
+      const line = raw.trimEnd();
+      if (!line.trim()) { flushPara(); flushList(); continue; }
+
+      let m = line.match(/^(#{1,4})\s+(.*)$/);
+      if (m) {
+        flushPara(); flushList();
+        const level = Math.min(m[1].length, 3);
+        out.push(`<h${level}>${inlineFmt(m[2])}</h${level}>`);
+        continue;
+      }
+      if (/^(-{3,}|\*{3,})$/.test(line.trim())) { flushPara(); flushList(); out.push('<hr>'); continue; }
+
+      m = line.match(/^[-*+]\s+(.*)$/);
+      if (m) {
+        flushPara();
+        if (!list || list.tag !== 'ul') { flushList(); list = { tag: 'ul', items: [] }; }
+        list.items.push(m[1]);
+        continue;
+      }
+      m = line.match(/^\d+[.)]\s+(.*)$/);
+      if (m) {
+        flushPara();
+        if (!list || list.tag !== 'ol') { flushList(); list = { tag: 'ol', items: [] }; }
+        list.items.push(m[1]);
+        continue;
+      }
+      m = line.match(/^&gt;\s?(.*)$/);
+      if (m) { flushPara(); flushList(); out.push(`<blockquote>${inlineFmt(m[1])}</blockquote>`); continue; }
+
+      if (list) { list.items[list.items.length - 1] += ' ' + line; continue; }
+      para.push(line);
+    }
+    flushPara();
+    flushList();
+    return out.join('');
+  }
+
+  function mdToHtml(src) {
+    const chunks = String(src == null ? '' : src).split(/```/);
+    let html = '';
+    chunks.forEach((chunk, index) => {
+      if (index % 2 === 1) {
+        const m = chunk.match(/^([\w+-]*)\r?\n([\s\S]*)$/);
+        const code = m ? m[2] : chunk;
+        html += `<pre><code>${escapeHtml(code.replace(/\s+$/, ''))}</code></pre>`;
+      } else {
+        html += blocksToHtml(escapeHtml(chunk));
+      }
+    });
+    return html;
+  }
+
+  /* ---------------------------------------------------------------- 渲染：会话 */
+
+  function renderSessions() {
+    convList.innerHTML = '';
+    const limit = 9;
+    const items = state.expanded ? state.sessions : state.sessions.slice(0, limit);
+
+    if (!state.sessions.length) {
+      const li = document.createElement('li');
+      li.className = 'empty-tip';
+      li.textContent = '还没有会话，发一条消息开始';
+      convList.appendChild(li);
+    }
+
+    items.forEach((session) => {
+      const li = document.createElement('li');
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'conv' + (session.session_id === state.sessionId ? ' is-active' : '');
+      btn.dataset.id = session.session_id;
+      btn.title = session.title || '未命名会话';
+
+      const title = document.createElement('span');
+      title.className = 'conv-title';
+      title.textContent = session.title || '未命名会话';
+
+      const time = document.createElement('span');
+      time.className = 'conv-time';
+      time.textContent = relTime(session.updated_at);
+
+      btn.append(title, time);
+      li.appendChild(btn);
+      convList.appendChild(li);
+    });
+
+    const rest = state.sessions.length - limit;
+    if (state.expanded) {
+      expandBtn.hidden = false;
+      expandBtn.textContent = '收起';
+    } else if (rest > 0) {
+      expandBtn.hidden = false;
+      expandBtn.textContent = `展开其余 ${rest} 个会话`;
+    } else {
+      expandBtn.hidden = true;
+    }
+  }
+
+  async function loadSessions() {
+    try {
+      const data = await api('/sessions');
+      state.sessions = data.sessions || [];
+      renderSessions();
+    } catch (err) {
+      console.warn('load sessions failed', err);
+    }
+  }
+
+  /* ---------------------------------------------------------------- 渲染：消息 */
+
+  function contentToText(content) {
+    if (typeof content === 'string') return content;
+    if (Array.isArray(content)) {
+      return content.map((block) => {
+        if (typeof block === 'string') return block;
+        if (block && typeof block === 'object') {
+          if (block.type === 'text') return block.text || '';
+          return `[${block.type || 'block'}]`;
+        }
+        return '';
+      }).filter(Boolean).join('\n');
+    }
+    if (content == null) return '';
+    return String(content);
+  }
+
+  function messageNode(message) {
+    if (message.role === 'human') {
+      const wrap = document.createElement('div');
+      wrap.className = 'msg user';
+      const bubble = document.createElement('div');
+      bubble.className = 'bubble';
+      bubble.textContent = contentToText(message.content);
+      wrap.appendChild(bubble);
+      return wrap;
+    }
+
+    if (message.role === 'tool') {
+      const wrap = document.createElement('div');
+      wrap.className = 'msg tool';
+      const mark = document.createElement('div');
+      mark.className = 'mark';
+      mark.innerHTML = BUG_SVG;
+      const body = document.createElement('div');
+      body.className = 'body';
+      const label = document.createElement('div');
+      label.className = 'tool-label';
+      label.textContent = '工具返回';
+      const block = document.createElement('div');
+      block.className = 'tool-block';
+      block.textContent = contentToText(message.content);
+      block.addEventListener('click', () => block.classList.toggle('is-open'));
+      body.append(label, block);
+      wrap.append(mark, body);
+      return wrap;
+    }
+
+    if (message.role === 'error') {
+      const wrap = document.createElement('div');
+      wrap.className = 'msg error';
+      const bubble = document.createElement('div');
+      bubble.className = 'bubble';
+      bubble.textContent = contentToText(message.content);
+      wrap.appendChild(bubble);
+      return wrap;
+    }
+
+    const wrap = document.createElement('div');
+    wrap.className = 'msg assistant';
+    const mark = document.createElement('div');
+    mark.className = 'mark';
+    mark.innerHTML = BUG_SVG;
+    const body = document.createElement('div');
+    body.className = 'body';
+    body.innerHTML = mdToHtml(contentToText(message.content));
+    wrap.append(mark, body);
+    return wrap;
+  }
+
+  function renderMessages() {
+    messagesEl.innerHTML = '';
+    state.messages.forEach((message) => messagesEl.appendChild(messageNode(message)));
+  }
+
+  function showTyping() {
+    const wrap = document.createElement('div');
+    wrap.className = 'msg assistant';
+    wrap.id = 'typing';
+    const mark = document.createElement('div');
+    mark.className = 'mark';
+    mark.innerHTML = BUG_SVG;
+    const body = document.createElement('div');
+    body.className = 'body';
+    body.innerHTML = '<span class="typing"><i></i><i></i><i></i></span>';
+    wrap.append(mark, body);
+    messagesEl.appendChild(wrap);
+    scrollToBottom();
+  }
+
+  function hideTyping() {
+    const el = $('typing');
+    if (el) el.remove();
+  }
+
+  function scrollToBottom() {
+    requestAnimationFrame(() => { threadEl.scrollTop = threadEl.scrollHeight; });
+  }
+
+  function setEmpty(isEmpty) {
+    app.classList.toggle('is-empty', isEmpty);
+  }
+
+  /* ---------------------------------------------------------------- 数据 */
+
+  async function loadHistory(sessionId) {
+    const data = await api(`/history/${encodeURIComponent(sessionId)}`);
+    state.messages = (data.messages || [])
+      .filter((m) => m.role !== 'system')
+      .map((m) => ({ role: m.role, content: contentToText(m.content) }));
+    renderMessages();
+    setEmpty(state.messages.length === 0);
+    if (state.messages.length) scrollToBottom();
+  }
+
+  async function refreshUsage(exact = false) {
+    if (!state.sessionId) return;
+    const path = `/context/${encodeURIComponent(state.sessionId)}${exact ? '/count' : ''}`;
+    const data = await api(path, { method: exact ? 'POST' : 'GET' });
+    state.usage = data;
+    renderStatus();
+    if (state.panelOpen) renderPanel();
+  }
+
+  async function refreshCost() {
+    if (!state.sessionId) return;
+    try {
+      state.cost = await api(`/cost/${encodeURIComponent(state.sessionId)}`);
+      if (state.panelOpen) renderPanel();
+    } catch (err) {
+      console.warn('load cost failed', err);
+    }
+  }
+
+  /* ---------------------------------------------------------------- 渲染：状态条 */
+
+  function renderStatus() {
+    const usage = state.usage;
+    ctxPill.classList.remove('is-exact', 'is-warn', 'is-over');
+    if (!usage) {
+      ctxText.textContent = '上下文 —';
+      return;
+    }
+    const pct = usage.percentage;
+    const total = usage.total_tokens || 0;
+    const win = usage.raw_max_tokens;
+
+    let classes = [];
+    if (usage.over_limit) classes.push('is-over');
+    else if (pct != null && pct >= 85) classes.push('is-warn');
+    else if (usage.is_total_estimated === false) classes.push('is-exact');
+    if (classes.length) ctxPill.classList.add(...classes);
+
+    const tail = usage.is_total_estimated ? '估算' : (usage.count_method === 'count_tokens' ? '精确' : '锚点');
+    ctxText.textContent = `上下文 ${fmt(total)} / ${fmtWindow(win)} · ${pct == null ? '—' : pct.toFixed(1)}% · ${tail}`;
+  }
+
+  /* ---------------------------------------------------------------- 渲染：面板 */
+
+  const NO_BAR = ['free_space', 'autocompact_buffer', 'compact_buffer'];
+
+  function catRow(cat, maxTokens) {
+    const tokens = cat.tokens || 0;
+    const isFree = NO_BAR.includes(cat.name);
+    const width = isFree ? 0 : Math.max(2, Math.round((tokens / Math.max(maxTokens, 1)) * 100));
+    const tag = METHOD_LABELS[cat.method] || '';
+    const tagClass = cat.method === 'exact_count' ? 'exact' : (cat.method === 'api_usage' ? 'anchor' : '');
+    return `<div class="cat${isFree ? ' is-free' : ''}" title="${CATEGORY_LABELS[cat.name] || cat.name}：${fmt(tokens)} tokens">
+      <span class="cat-name">${CATEGORY_LABELS[cat.name] || cat.name}</span>
+      <span class="cat-track"><i style="width:${width}%"></i></span>
+      <span class="cat-num">${fmt(tokens)}</span>
+      <span class="cat-tag ${tagClass}">${tag}</span>
+    </div>`;
+  }
+
+  const COUNT_METHODS = {
+    count_tokens: 'CountTokens（免费）',
+    fallback: 'max_tokens=1 降级（计费）',
+    http: 'HTTP CountTokens',
+    local_estimate: '未启用精确计数',
+  };
+
+  function countMethodLabel(usage) {
+    const base = COUNT_METHODS[usage.count_method] || usage.count_method || '—';
+    return usage.count_requests ? `${base} · ${usage.count_requests} 次` : base;
+  }
+
+  function renderPanel() {
+    const usage = state.usage;
+    if (!usage) {
+      panelBody.innerHTML = '<div class="panel-empty">发送一条消息后，这里显示上下文占用与成本</div>';
+      return;
+    }
+
+    const win = usage.raw_max_tokens;
+    const pct = usage.percentage;
+    const total = usage.total_tokens || 0;
+    const barWidth = Math.min(100, Math.max(0, pct == null ? 0 : pct));
+    const barClass = usage.over_limit ? ' is-over' : (pct != null && pct >= 85 ? ' is-warn' : '');
+
+    const cats = (usage.categories || []).filter((c) => (c.tokens || 0) > 0 || VISIBLE_ALWAYS.includes(c.name));
+    // 预留/空闲类不参与缩放，否则内容类别的条会全部趋近 0
+    const maxTokens = cats
+      .filter((c) => !NO_BAR.includes(c.name))
+      .reduce((m, c) => Math.max(m, c.tokens || 0), 1);
+    const anchor = usage.anchor;
+
+    const cost = state.cost;
+    const totals = cost ? cost.totals : null;
+    const kinds = cost ? cost.by_kind : null;
+
+    panelBody.innerHTML = `
+      <div class="usage-hero">
+        <div class="big">${fmt(total)}<small>/ ${fmtWindow(win)}</small></div>
+        <div class="sub">${pct == null ? '未知窗口' : pct.toFixed(2) + '% 已用'} · 可用 ${fmt(usage.available)} · 预留 ${fmt(usage.buffer)}</div>
+        <div class="bar${barClass}"><span style="width:${barWidth}%"></span></div>
+      </div>
+      <div class="panel-actions">
+        <button class="pbtn" data-action="refresh">刷新</button>
+        <button class="pbtn primary" data-action="exact" ${state.counting ? 'disabled' : ''}>
+          ${state.counting ? '计数中…' : '精确计数'}
+        </button>
+      </div>
+
+      <div class="panel-section">
+        <h3>分类账本 <em>${usage.count_method === 'count_tokens' || usage.count_method === 'fallback' || usage.count_method === 'http' ? '精确计数' : (usage.is_total_estimated ? '含本地估算' : 'API 锚点')}</em></h3>
+        ${cats.map((c) => catRow(c, maxTokens)).join('')}
+      </div>
+
+      <div class="panel-section">
+        <h3>锚点</h3>
+        ${anchor ? `<div class="kv"><span>位置</span><b>第 ${anchor.message_index} 条消息</b></div>
+          <div class="kv"><span>输入 tokens</span><b>${fmt(anchor.input_tokens)}</b></div>
+          <div class="kv"><span>缓存命中</span><b>${fmt(anchor.cache_read)}</b></div>
+          <div class="kv"><span>来源</span><b>${anchor.source === 'callback' ? '回调实时采集' : '从消息反推'}</b></div>`
+        : '<div class="kv"><span>暂无锚点</span><b>全量本地估算</b></div>'}
+        <div class="kv"><span>计数方式</span><b>${countMethodLabel(usage)}</b></div>
+        ${usage.count_method && usage.count_method !== 'local_estimate'
+          ? '<div class="note" style="margin-top:8px">精确计数开启后，总量与 messages 以 CountTokens 结果为准，锚点仅作参考。</div>'
+          : ''}
+      </div>
+
+      <div class="panel-section">
+        <h3>计费 <em>只认 API Usage</em></h3>
+        ${totals && totals.requests > 0 ? `
+          <div class="kv"><span>请求次数</span><b>${fmt(totals.requests)}</b></div>
+          <div class="kv"><span>输入（未命中）</span><b>${fmt(totals.input_uncached_tokens)}</b></div>
+          <div class="kv"><span>缓存读取</span><b>${fmt(totals.cache_read_tokens)}</b></div>
+          <div class="kv"><span>输出</span><b>${fmt(totals.output_tokens)}</b></div>
+          <div class="kv"><span>会话</span><b>${fmt(kinds?.chat?.requests)} 对话 / ${fmt(kinds?.count_tokens?.requests)} 计数</b></div>
+          <div class="kv total"><span>累计成本</span><b>${money(totals.cost)}</b></div>
+        ` : '<div class="panel-empty">本会话暂无计费记录<br><span style="font-size:10.5px">Token 统计接入后开始累计</span></div>'}
+      </div>
+
+      <div class="note">
+        上下文占用与计费是两套独立统计：估算值只用于判断窗口是否够用，
+        永远不会进入成本账本；精确计数优先走免费的 CountTokens。
+      </div>
+    `;
+  }
+
+  function setPanel(open) {
+    state.panelOpen = open;
+    app.classList.toggle('panel-open', open);
+    panel.classList.toggle('is-open', open);
+    panel.setAttribute('aria-hidden', open ? 'false' : 'true');
+    if (open) renderPanel();
+  }
+
+  /* ---------------------------------------------------------------- 交互 */
+
+  function resizeInput() {
+    input.style.height = 'auto';
+    input.style.height = Math.min(input.scrollHeight, 200) + 'px';
+  }
+
+  function updateSend() {
+    sendBtn.disabled = state.sending || !input.value.trim();
+  }
+
+  function newChat() {
+    state.sessionId = newId();
+    state.messages = [];
+    state.usage = null;
+    state.cost = null;
+    setPanel(false);
+    renderMessages();
+    setEmpty(true);
+    renderStatus();
+    renderSessions();
+    input.value = '';
+    resizeInput();
+    updateSend();
+    input.focus();
+  }
+
+  async function selectSession(sessionId) {
+    if (!sessionId || sessionId === state.sessionId) {
+      renderSessions();
+      return;
+    }
+    state.sessionId = sessionId;
+    state.usage = null;
+    state.cost = null;
+    renderSessions();
+    renderStatus();
+    messagesEl.innerHTML = '';
+    try {
+      await loadHistory(sessionId);
+      await Promise.all([refreshUsage().catch(() => {}), refreshCost()]);
+    } catch (err) {
+      toast(`读取会话失败：${err.message}`);
+    }
+  }
+
+  async function send() {
+    const text = input.value.trim();
+    if (!text || state.sending) return;
+    if (!state.sessionId) state.sessionId = newId();
+
+    state.sending = true;
+    updateSend();
+    state.messages.push({ role: 'human', content: text });
+    setEmpty(false);
+    messagesEl.appendChild(messageNode(state.messages[state.messages.length - 1]));
+    input.value = '';
+    resizeInput();
+    updateSend();
+    showTyping();
+
+    try {
+      const data = await api('/chat', {
+        method: 'POST',
+        body: JSON.stringify({ session_id: state.sessionId, message: text }),
+      });
+      hideTyping();
+      await loadHistory(state.sessionId);
+      await Promise.all([refreshUsage().catch(() => {}), refreshCost(), loadSessions()]);
+      if (!state.messages.length && data.reply) {
+        state.messages.push({ role: 'ai', content: data.reply });
+        renderMessages();
+        setEmpty(false);
+      }
+    } catch (err) {
+      hideTyping();
+      state.messages.push({ role: 'error', content: `请求失败：${err.message}` });
+      renderMessages();
+      scrollToBottom();
+    } finally {
+      state.sending = false;
+      updateSend();
+      input.focus();
+    }
+  }
+
+  /* ---------------------------------------------------------------- 绑定 */
+
+  $('newSession').addEventListener('click', newChat);
+  $('togglePanel').addEventListener('click', () => setPanel(!state.panelOpen));
+  $('openPanel').addEventListener('click', () => setPanel(true));
+  $('closePanel').addEventListener('click', () => setPanel(false));
+  $('modelChip').addEventListener('click', () => setPanel(true));
+  $('modeBtn').addEventListener('click', () => setPanel(true));
+  ctxPill.addEventListener('click', () => setPanel(true));
+
+  $('composer').addEventListener('submit', (event) => {
+    event.preventDefault();
+    send();
+  });
+
+  input.addEventListener('input', () => {
+    resizeInput();
+    updateSend();
+  });
+
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      send();
+    }
+  });
+
+  convList.addEventListener('click', (event) => {
+    const btn = event.target.closest('.conv');
+    if (btn && btn.dataset.id) selectSession(btn.dataset.id);
+  });
+
+  expandBtn.addEventListener('click', () => {
+    state.expanded = !state.expanded;
+    renderSessions();
+  });
+
+  panelBody.addEventListener('click', async (event) => {
+    const btn = event.target.closest('[data-action]');
+    if (!btn) return;
+    if (btn.dataset.action === 'refresh') {
+      try {
+        await Promise.all([refreshUsage(), refreshCost()]);
+        toast('已刷新');
+      } catch (err) {
+        toast(`刷新失败：${err.message}`);
+      }
+      return;
+    }
+    if (btn.dataset.action === 'exact') {
+      if (state.counting) return;
+      state.counting = true;
+      renderPanel();
+      try {
+        await refreshUsage(true);
+        await refreshCost();
+        toast('精确计数完成');
+      } catch (err) {
+        toast(`精确计数失败：${err.message}`);
+      } finally {
+        state.counting = false;
+        renderPanel();
+      }
+    }
+  });
+
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && state.panelOpen) setPanel(false);
+  });
+
+  /* ---------------------------------------------------------------- 启动 */
+
+  async function boot() {
+    const params = new URLSearchParams(window.location.search);
+    const initial = params.get('session');
+    await loadSessions();
+    if (initial) {
+      state.sessionId = null;
+      await selectSession(initial);
+    } else {
+      newChat();
+    }
+    if (params.get('panel') === '1') setPanel(true);
+  }
+
+  boot();
+})();

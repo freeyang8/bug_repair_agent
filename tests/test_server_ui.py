@@ -1,0 +1,70 @@
+"""服务层收口：前端页面 / 静态资源 / 会话列表。不联网、不调模型。"""
+import json
+
+from fastapi.testclient import TestClient
+
+import server
+import session_store
+
+
+def test_index_serves_ui():
+    with TestClient(server.api) as client:
+        response = client.get("/")
+    assert response.status_code == 200
+    assert "text/html" in response.headers["content-type"]
+    assert "Bug Repair Agent" in response.text
+    assert "/static/app.js" in response.text
+
+
+def test_static_assets_served():
+    with TestClient(server.api) as client:
+        css = client.get("/static/style.css")
+        js = client.get("/static/app.js")
+    assert css.status_code == 200
+    assert "text/css" in css.headers["content-type"]
+    assert "--accent" in css.text
+    assert js.status_code == 200
+    assert "javascript" in js.headers["content-type"]
+    assert "collectContextData" not in js.text  # 前端只调接口，不含后端逻辑
+
+
+def test_sessions_lists_saved_session(tmp_path, monkeypatch):
+    monkeypatch.setattr(session_store, "SESSIONS_DIR", tmp_path)
+    payload = [
+        {"type": "human", "content": "你好，帮我看看这个 bug"},
+        {"type": "ai", "content": "好的", "tool_calls": []},
+        {"type": "tool", "content": "ok", "tool_call_id": "c1"},
+        {"type": "ai", "content": "修好了"},
+    ]
+    (tmp_path / "abc.json").write_text(
+        json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+    )
+    with TestClient(server.api) as client:
+        data = client.get("/sessions").json()
+
+    assert len(data["sessions"]) == 1
+    item = data["sessions"][0]
+    assert item["session_id"] == "abc"
+    assert item["title"] == "你好，帮我看看这个 bug"
+    assert item["message_count"] == 3  # human + 两条 ai，tool 不计
+    assert item["updated_at"]
+
+
+def test_sessions_skips_broken_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(session_store, "SESSIONS_DIR", tmp_path)
+    (tmp_path / "broken.json").write_text("{not json", encoding="utf-8")
+    with TestClient(server.api) as client:
+        data = client.get("/sessions").json()
+    assert data["sessions"] == []
+
+
+def test_session_title_falls_back_when_missing(tmp_path, monkeypatch):
+    monkeypatch.setattr(session_store, "SESSIONS_DIR", tmp_path)
+    (tmp_path / "no-human.json").write_text(
+        json.dumps([{"type": "ai", "content": "只有一条回复"}], ensure_ascii=False),
+        encoding="utf-8",
+    )
+    with TestClient(server.api) as client:
+        data = client.get("/sessions").json()
+    assert data["sessions"][0]["title"] == "未命名会话"
+    assert data["sessions"][0]["message_count"] == 1

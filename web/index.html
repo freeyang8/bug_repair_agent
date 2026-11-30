@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bug Repair Agent</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23111318'/%3E%3Cg fill='none' stroke='%23fff' stroke-width='1.9' stroke-linecap='round'%3E%3Cellipse cx='16' cy='17.5' rx='5' ry='6'/%3E%3Cpath d='M16 11.5v12'/%3E%3Cpath d='M11.5 14 9 12.8M11.4 17.5H8.8M11.5 21 9.2 22.2M20.5 14 23 12.8M20.6 17.5h2.6M20.5 21l2.3 1.2'/%3E%3C/g%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="app is-empty" id="app">
+
+  <!-- ============ 侧边栏 ============ -->
+  <aside class="sidebar">
+    <div class="brand">
+      <span class="brand-mark">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <ellipse cx="12" cy="13.2" rx="5.4" ry="6.4"></ellipse>
+          <path d="M12 7v12.4"></path>
+          <path d="M6.7 9.6 3.6 8.1M6.5 13.1H3.2M6.8 16.6 3.9 18.1M17.3 9.6l3.1-1.5M17.5 13.1h3.3M17.2 16.6l2.9 1.5"></path>
+          <path d="M9.6 5.6 8.1 3.3M14.4 5.6l1.5-2.3"></path>
+        </svg>
+      </span>
+      <span class="brand-name">bug repair</span>
+      <span class="brand-badge">AGENT</span>
+    </div>
+
+    <button class="new-session" id="newSession">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"></path></svg>
+      <span>新会话</span>
+    </button>
+
+    <nav class="nav">
+      <button class="nav-item" id="openPanel">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3.5" y="4.5" width="17" height="15" rx="3"></rect>
+          <path d="M12 4.5v15M7.4 9.2h1.9M7.4 12h1.9M7.4 14.8h1.9"></path>
+        </svg>
+        <span>上下文与成本</span>
+      </button>
+    </nav>
+
+    <div class="sections">
+      <section class="section">
+        <header class="section-head">
+          <span>工作区</span>
+          <span class="section-actions">
+            <button class="mini-btn" title="搜索会话">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="6.2"></circle><path d="m16 16 4 4"></path></svg>
+            </button>
+            <button class="mini-btn" title="按更新时间排序">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M7 4v16M7 20l-3-3M7 20l3-3M17 20V4M17 4l-3 3M17 4l3 3"></path></svg>
+            </button>
+            <button class="mini-btn" title="新建工作区">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5v9a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-6a2 2 0 0 0-2-2h-6l-2-3h-5a2 2 0 0 0-2 2Z"></path><path d="M12 12.5v4M10 14.5h4"></path></svg>
+            </button>
+          </span>
+        </header>
+        <div class="tree">
+          <div class="tree-item is-active">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5v9a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-6a2 2 0 0 0-2-2h-6l-2-3h-5a2 2 0 0 0-2 2Z"></path></svg>
+            <span>bug_repair_agent</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="section section-grow">
+        <header class="section-head"><span>未分组</span></header>
+        <ul class="conv-list" id="convList"></ul>
+        <button class="expand-btn" id="expandBtn" hidden></button>
+      </section>
+    </div>
+
+    <footer class="sidebar-foot">
+      <span class="avatar">BR</span>
+      <span class="foot-text">本地会话</span>
+      <span class="version">v1.0</span>
+    </footer>
+  </aside>
+
+  <!-- ============ 主区域 ============ -->
+  <main class="main">
+    <button class="panel-toggle" id="togglePanel" title="上下文与成本">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="3.5" y="4.5" width="17" height="15" rx="3"></rect>
+        <path d="M14.5 4.5v15"></path>
+      </svg>
+    </button>
+
+    <div class="stage" id="stage">
+      <div class="empty" id="empty">
+        <div class="empty-title">
+          <span class="empty-mark">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <ellipse cx="12" cy="13.2" rx="5.4" ry="6.4"></ellipse>
+              <path d="M12 7v12.4"></path>
+              <path d="M6.7 9.6 3.6 8.1M6.5 13.1H3.2M6.8 16.6 3.9 18.1M17.3 9.6l3.1-1.5M17.5 13.1h3.3M17.2 16.6l2.9 1.5"></path>
+              <path d="M9.6 5.6 8.1 3.3M14.4 5.6l1.5-2.3"></path>
+            </svg>
+          </span>
+          <h1>开始一次修复对话</h1>
+          <span class="chip-preview">预览版</span>
+        </div>
+        <div class="empty-meta">
+          <span class="meta-item">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5v9a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-6a2 2 0 0 0-2-2h-6l-2-3h-5a2 2 0 0 0-2 2Z"></path></svg>
+            <span>bug_repair_agent</span>
+            <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="m6 9 6 6 6-6"></path></svg>
+          </span>
+          <button class="meta-item meta-btn" id="modeBtn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"></circle><path d="M12 3.5v2.2M12 18.3v2.2M4.6 12h2.2M17.2 12h2.2M6.8 6.8l1.6 1.6M15.6 15.6l1.6 1.6M17.2 6.8l-1.6 1.6M8.4 15.6l-1.6 1.6"></path></svg>
+            <span>标准模式</span>
+            <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="m6 9 6 6 6-6"></path></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="thread" id="thread">
+        <div class="messages" id="messages"></div>
+      </div>
+
+      <div class="composer-wrap">
+        <form class="composer" id="composer">
+          <textarea id="input" rows="1" placeholder="描述你想要修复的问题，/ 调用指令，@ 文件或对话"></textarea>
+          <div class="composer-bar">
+            <button type="button" class="plus-btn" title="添加内容">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"></path></svg>
+            </button>
+            <span class="mode-chip">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5l2.3 5.4 5.4 2.3-5.4 2.3L12 18.9l-2.3-5.4L4.3 11.2l5.4-2.3Z"></path></svg>
+              工作区内修改
+            </span>
+            <span class="spacer"></span>
+            <button type="button" class="model-chip" id="modelChip">
+              <span>DeepSeek-V4.1-Flash</span>
+              <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="m6 9 6 6 6-6"></path></svg>
+            </button>
+            <button type="submit" class="send-btn" id="sendBtn" disabled title="发送">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M12 5l-6 6M12 5l6 6"></path></svg>
+            </button>
+          </div>
+        </form>
+        <div class="statusline">
+          <button class="ctx-pill" id="ctxPill" title="查看上下文与成本">
+            <span class="dot" id="ctxDot"></span>
+            <span id="ctxText">上下文 —</span>
+          </button>
+          <span class="hint">Enter 发送 · Shift + Enter 换行</span>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- ============ 右侧面板 ============ -->
+  <aside class="panel" id="panel" aria-hidden="true">
+    <header class="panel-head">
+      <div>
+        <h2>上下文与成本</h2>
+        <p class="panel-sub">上下文用量与计费是两套独立统计</p>
+      </div>
+      <button class="icon-btn" id="closePanel" title="关闭">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="m6 6 12 12M18 6 6 18"></path></svg>
+      </button>
+    </header>
+    <div class="panel-body" id="panelBody"></div>
+  </aside>
+
+  <div class="toast" id="toast" hidden></div>
+</div>
+<script src="/static/app.js"></script>
+</body>
+</html>
