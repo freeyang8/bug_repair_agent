@@ -67,6 +67,34 @@ def _isolated_compaction(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolated_workspace(tmp_path, monkeypatch):
+    """工作空间：启动参数逐测试清空，信任缓存/审计缓冲/沙箱适配器复位。
+
+    会话目录也指到临时目录：Workspace 快照与会话消息同目录，
+    否则测试会读写仓库里真实的 sessions/。
+    """
+    import session_store
+
+    monkeypatch.setattr(session_store, "SESSIONS_DIR", tmp_path / "sessions")
+    for k in (
+        "BUG_REPAIR_AGENT_CWD",
+        "BUG_REPAIR_AGENT_ORIGINAL_CWD",
+        "BUG_REPAIR_AGENT_RESTRICTED",
+        "BUG_REPAIR_AGENT_ADD_DIRS",
+        "BUG_REPAIR_AGENT_PERMISSION_MODE",
+        "BUG_REPAIR_AGENT_TRUST",
+        "BUG_REPAIR_AGENT_BLOCK_READS_OUTSIDE",
+        "BUG_REPAIR_AGENT_BLOCK_WRITES_OUTSIDE",
+    ):
+        monkeypatch.delenv(k, raising=False)
+    import workspace
+
+    workspace.resetForTests()
+    yield
+    workspace.resetForTests()
+
+
+@pytest.fixture(autouse=True)
 def _isolated_tool_runtime():
     """工具运行时的进程级状态（读状态/锁/历史/暂存/钩子）逐测试复位。"""
     import tool_runtime

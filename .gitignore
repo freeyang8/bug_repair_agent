@@ -12,3 +12,6 @@ sessions/
 .screenshots/
 eval_workspace/
 .deepeval/
+
+# pytest 临时目录（避免写到系统 Temp）
+.pytest_tmp/
