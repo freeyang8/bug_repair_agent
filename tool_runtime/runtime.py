@@ -28,6 +28,7 @@ class ToolRuntime:
     hooks: HookManager
     dispatcher: ToolDispatcher
     base_context: ToolContext
+    workspace_manager: object | None = None
     _tools: list | None = field(default=None, repr=False)
 
     # ---------------------------------------------------------- 视图
@@ -37,14 +38,44 @@ class ToolRuntime:
         return self.registry.all()
 
     def context_for_call(self) -> ToolContext:
-        """每次调用刷新 session/turn：日志上下文由外层 turnScope 提供。"""
+        """每次调用刷新 session/turn 与工作空间。
+
+        有 Workspace Manager 时，cwd / 追加目录 / restricted / 权限模式 / block_* 一律以
+        会话的工作空间快照为准；没有时退回 base_context（保持既有行为）。
+        """
         current = log_context.currentContext()
         base = self.base_context
         session_id = base.session_id or current.session_id
         turn_id = base.turn_id or current.turn_id
+        if self.workspace_manager is not None and session_id:
+            from_workspace = self._context_from_workspace(str(session_id), turn_id)
+            if from_workspace is not None:
+                return from_workspace
         if session_id == base.session_id and turn_id == base.turn_id:
             return base
         return base.replace(session_id=session_id, turn_id=turn_id)
+
+    def _context_from_workspace(self, session_id: str, turn_id: str | None) -> ToolContext | None:
+        try:
+            context = self.workspace_manager.context_for(session_id)
+        except Exception:
+            return None
+        base = self.base_context
+        return ToolContext(
+            cwd=context.cwd,
+            additional_working_directories=tuple(context.roots()[1:]),
+            permission_mode=context.permissions.mode,
+            restricted=context.restricted,
+            session_id=session_id,
+            turn_id=turn_id,
+            features=base.features,
+            saves_text_as_sent=base.saves_text_as_sent,
+            original_cwd=context.original_cwd,
+            trust_status=context.trust_status,
+            block_reads_outside=context.permissions.block_file_tool_reads_outside_working_directories,
+            block_writes_outside=context.permissions.block_writes_outside_working_directories,
+            workspace=context,
+        )
 
     @property
     def tools(self) -> list:
@@ -100,6 +131,7 @@ def build_default_runtime(
     approval=None,
     registry: ToolRegistry | None = None,
     register_builtins: bool = True,
+    workspace_manager=None,
 ) -> ToolRuntime:
     permissions = PermissionManager(
         rules=rules,
@@ -138,4 +170,5 @@ def build_default_runtime(
         hooks=hooks,
         dispatcher=dispatcher,
         base_context=context,
+        workspace_manager=workspace_manager,
     )

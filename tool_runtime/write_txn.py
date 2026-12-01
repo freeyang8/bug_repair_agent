@@ -150,6 +150,15 @@ def _parse_hunk_count(value: str) -> int:
 # ---------------------------------------------------------------- 原子写
 
 
+def _sandbox_check(path) -> None:
+    """系统级沙箱兜底：当前平台未接入时适配器是 no-op，拒绝时抛 sandbox_violation。"""
+    try:
+        from workspace import checkSandbox
+    except ImportError:
+        return
+    checkSandbox(path, "write")
+
+
 def atomic_write(path: Path, data: bytes, *, mode: int | None = None) -> None:
     directory = path.parent
     directory.mkdir(parents=True, exist_ok=True)
@@ -241,6 +250,7 @@ def write_transaction(
     saves_text_as_sent: bool = False,
     tool_name: str = "Write",
     user_modified: bool = False,
+    pre_write_check: Callable[[Path], None] | None = None,
 ) -> WriteOutcome:
     target = Path(path)
     history = history or file_history
@@ -295,6 +305,10 @@ def write_transaction(
             )
 
         data = final_text.encode(encoding)
+        # 落盘前的最后一道门：路径身份可能在上面的校验之后被替换（符号链接/目录交换）
+        if pre_write_check is not None:
+            pre_write_check(target)
+        _sandbox_check(target)
         atomic_write(target, data, mode=mode)
 
         # 写后状态：保证紧接着的 Edit 不会被误判为过期

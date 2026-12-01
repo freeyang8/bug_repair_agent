@@ -61,6 +61,7 @@ from .registry import ToolRegistry
 from .results import ResultManager, ToolResultBlock, blocks_to_text
 from .runtime import ToolRuntime, build_default_runtime
 from .types import (
+    PERMISSION_MODES,
     ExposureResult,
     LoadedSchema,
     PermissionResult,
@@ -86,6 +87,7 @@ from .write_txn import (
 
 __all__ = [
     # 类型
+    "PERMISSION_MODES",
     "ExposureResult",
     "LoadedSchema",
     "PermissionResult",
