@@ -19,7 +19,7 @@ import session_store
 import token_management as tm
 from agent_loop import SYSTEM_PROMPT, TOOLS, app as agent, llm as agent_llm  # 导入即完成 load_dotenv + 编译图，仅一次
 
-MODEL_NAME = "deepseek:deepseek-chat"  # 与 agent_loop.py 的 init_chat_model 参数保持一致
+MODEL_NAME = "deepseek:deepseek-flash"  # 与 agent_loop.py 的 init_chat_model 参数保持一致
 WEB_DIR = Path(__file__).resolve().parent / "web"
 
 
@@ -29,7 +29,7 @@ async def lifespan(_: FastAPI):
     agent_logging.startup(model=MODEL_NAME)
     # Token 统计：注册上下文来源与精确计数通道（本地估算零成本，精确计数按需触发）
     tm.configureTokenManagement(
-        model_requested=MODEL_NAME.split(":", 1)[-1],  # "deepseek-chat"
+        model_requested=MODEL_NAME.split(":", 1)[-1],  # "deepseek-flash"
         messages_provider=lambda sid: agent.get_state(_config(sid)).values.get("messages", []),
         system_prompt=SYSTEM_PROMPT,
         tools=TOOLS,

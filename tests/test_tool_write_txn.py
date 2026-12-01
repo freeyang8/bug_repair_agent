@@ -141,12 +141,16 @@ def test_lsp_notifier_called(tmp_path):
 def test_concurrent_writes_are_serialized(tmp_path):
     target = tmp_path / "a.txt"
     target.write_text("0", encoding="utf-8")
+    errors: list[BaseException] = []
 
     def bump(old, existed):
         return str(int(old or "0") + 1)
 
     def worker():
-        write_transaction(target, build_new_text=bump)
+        try:
+            write_transaction(target, build_new_text=bump)
+        except BaseException as exc:  # noqa: BLE001 - 线程里的异常要带回主线程才看得见
+            errors.append(exc)
 
     threads = [threading.Thread(target=worker) for _ in range(8)]
     for thread in threads:
@@ -154,6 +158,7 @@ def test_concurrent_writes_are_serialized(tmp_path):
     for thread in threads:
         thread.join()
 
+    assert errors == [], errors
     assert target.read_text(encoding="utf-8") == "8"
 
 

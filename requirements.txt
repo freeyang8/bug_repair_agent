@@ -1,0 +1,16 @@
+# 运行依赖（钉版本，与 .venv 一致）
+fastapi==0.165.0
+uvicorn==0.54.0
+langchain==1.5.0
+langchain-core==1.8.1
+langchain-deepseek==1.2.0
+langgraph==1.2.22
+langgraph-checkpoint==4.3.2
+langgraph-prebuilt==1.1.2
+python-dotenv==1.2.4
+pydantic==2.14.3
+openai==3.51.0
+anthropic==2.14.0
+requests==2.34.2
+pypdf==7.2.0
+charset-normalizer==3.5.2

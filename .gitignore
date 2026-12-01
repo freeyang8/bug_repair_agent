@@ -9,5 +9,6 @@ __pycache__/
 
 # 运行时产物（可重新生成，不入库）
 sessions/
-agent_logging/
 .screenshots/
+eval_workspace/
+.deepeval/

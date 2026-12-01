@@ -19,7 +19,7 @@ class AgentState(TypedDict):
 # ========== 2. LLM 实例 ==========
 # 需要安装：pip install langchain-deepseek
 # 需要环境变量：DEEPSEEK_API_KEY
-llm = init_chat_model("deepseek:deepseek-chat", temperature=0)
+llm = init_chat_model("deepseek:deepseek-flash", temperature=0)
 
 # ========== 3. 工具：统一由 Tool Runtime 注册与调度 ==========
 # 注册表里只有 Read / Write / Edit 三个内置文件工具；

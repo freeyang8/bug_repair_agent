@@ -1,0 +1,37 @@
+name: DeepEval Evaluation
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: evaluation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deepeval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # fork PR 拿不到 secrets：直接跳过，避免拿着空密钥白跑
+    if: ${{ github.event_name == 'workflow_dispatch' || !github.event.pull_request.head.repo.fork }}
+    env:
+      DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+      DEEPEVAL_TELEMETRY_OPT_OUT: "1"     # 关遥测
+      DEEPEVAL_DISABLE_DOTENV: "1"        # CI 里没有 .env，也不让它找
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Preflight key
+        run: if [ -z "$DEEPSEEK_API_KEY" ]; then echo "DEEPSEEK_API_KEY secret 未配置"; exit 1; fi
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+      - name: Run DeepEval suite
+        # runner 上下文只在 step 级可用，放 job env 会让整个 workflow 变成 Invalid workflow file
+        env:
+          BUG_REPAIR_AGENT_HOME: ${{ runner.temp }}/agent_home
+        run: deepeval test run evaluation/eval_agent.py

@@ -158,7 +158,9 @@ def test_read_large_file_guard(runtime, tmp_path, monkeypatch):
 def test_read_large_file_streaming(runtime, tmp_path, monkeypatch):
     import tool_runtime.builtin.read as read_module
 
-    monkeypatch.setattr(read_module, "MAX_SIZE_BYTES", 10)
+    # 阈值设 5：10 字节的文件在 Linux（LF）和 Windows（CRLF）上都一定超限，
+    # 不能依赖 write_text 的换行转换（Linux 上 "a\nb\n..." 正好是 10 字节）
+    monkeypatch.setattr(read_module, "MAX_SIZE_BYTES", 5)
     monkeypatch.setattr(read_module, "MAX_LARGE_PAGE_LINES", 2)
     target = tmp_path / "big.txt"
     target.write_text("a\nb\nc\nd\ne\n", encoding="utf-8")
