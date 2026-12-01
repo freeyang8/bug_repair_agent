@@ -490,6 +490,37 @@ svg { display: block; }
 }
 .toast.is-show { opacity: 1; transform: translate(-50%, 0); }
 
+/* ============================== 工作空间 ============================== */
+.ws-root {
+  display: flex; align-items: center; gap: 7px;
+  padding: 5px 0; font-size: 11.5px; color: var(--text-2);
+}
+.ws-root code {
+  flex: 1; min-width: 0; font-family: var(--mono); font-size: 11px;
+  color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ws-tag {
+  flex: 0 0 auto; font-size: 10px; padding: 1px 6px; border-radius: 999px;
+  background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-border);
+}
+.ws-x {
+  flex: 0 0 auto; font-size: 10.5px; padding: 1px 7px; border-radius: 6px;
+  border: 1px solid var(--border); background: #fff; color: var(--text-3);
+}
+.ws-x:hover { color: var(--danger); border-color: #f4c7c7; }
+.ws-add { display: flex; gap: 6px; margin-top: 9px; }
+.ws-add input {
+  flex: 1; min-width: 0; height: 28px; padding: 0 9px;
+  border: 1px solid var(--border); border-radius: 8px;
+  font-family: var(--mono); font-size: 11px; color: var(--text); background: #fff;
+}
+.ws-add input:focus { outline: none; border-color: var(--accent-border); box-shadow: 0 0 0 3px var(--accent-soft); }
+.ws-toggle {
+  display: flex; align-items: center; gap: 7px; margin-top: 10px;
+  font-size: 11.5px; color: var(--text-2); cursor: pointer;
+}
+.ws-toggle input { accent-color: var(--accent); }
+
 @media (max-width: 920px) {
   .sidebar { width: 200px; flex-basis: 200px; }
   .app.panel-open .main { padding-right: 0; }

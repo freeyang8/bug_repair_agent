@@ -44,6 +44,7 @@
     messages: [],
     usage: null,
     cost: null,
+    workspace: null,
     sending: false,
     counting: false,
     expanded: false,
@@ -390,6 +391,63 @@
     }
   }
 
+  async function refreshWorkspace() {
+    if (!state.sessionId) return;
+    try {
+      state.workspace = await api(`/workspace/${encodeURIComponent(state.sessionId)}`);
+      if (state.panelOpen) renderPanel();
+    } catch (err) {
+      console.warn('load workspace failed', err);
+    }
+  }
+
+  /* ---------------------------------------------------------------- 渲染：工作空间 */
+
+  const TRUST_LABELS = { trusted: '可信', untrusted: '不可信', unknown: '未知' };
+
+  function shortPath(value) {
+    if (!value) return '—';
+    const parts = String(value).split(/[\\/]/).filter(Boolean);
+    return parts.length <= 2 ? String(value) : '…/' + parts.slice(-2).join('/');
+  }
+
+  function workspaceSection() {
+    const ws = state.workspace;
+    if (!ws) return '';
+    const additional = (ws.additional_directories || []).map((item) => item.canonicalPath);
+    const roots = (ws.roots || [])
+      .map((root, index) => {
+        const label = index === 0 ? 'cwd' : '追加';
+        const remove = index === 0
+          ? ''
+          : `<button class="ws-x" data-action="rm-dir" data-path="${escapeHtml(root)}">移除</button>`;
+        return `<div class="ws-root">
+          <span class="ws-tag">${label}</span>
+          <code title="${escapeHtml(root)}">${escapeHtml(root)}</code>${remove}
+        </div>`;
+      })
+      .join('');
+    const sandbox = ws.sandbox || {};
+    const hint = additional.length ? '' : '<div class="note">工作目录外的路径需要先添加为工作目录。</div>';
+
+    return `<div class="panel-section">
+      <h3>工作空间 <em>${ws.restricted ? 'restricted' : escapeHtml(ws.permissions.mode)}</em></h3>
+      ${roots}
+      <div class="ws-add">
+        <input id="wsPath" type="text" spellcheck="false" placeholder="添加工作目录，如 D:/Projects/Shared">
+        <button class="pbtn" data-action="add-dir">添加</button>
+      </div>
+      ${hint}
+      <label class="ws-toggle">
+        <input type="checkbox" id="wsRestricted" ${ws.restricted ? 'checked' : ''}>
+        <span>只允许在工作目录内读写</span>
+      </label>
+      <div class="kv"><span>启动目录</span><b title="${escapeHtml(ws.original_cwd)}">${escapeHtml(shortPath(ws.original_cwd))}</b></div>
+      <div class="kv"><span>项目信任</span><b>${TRUST_LABELS[ws.trust_status] || ws.trust_status}</b></div>
+      <div class="kv"><span>系统沙箱</span><b>${sandbox.available ? '已启用' : '未启用（应用层防护）'}</b></div>
+    </div>`;
+  }
+
   /* ---------------------------------------------------------------- 渲染：状态条 */
 
   function renderStatus() {
@@ -446,7 +504,9 @@
   function renderPanel() {
     const usage = state.usage;
     if (!usage) {
-      panelBody.innerHTML = '<div class="panel-empty">发送一条消息后，这里显示上下文占用与成本</div>';
+      panelBody.innerHTML =
+        workspaceSection() ||
+        '<div class="panel-empty">发送一条消息后，这里显示上下文占用与成本</div>';
       return;
     }
 
@@ -479,6 +539,8 @@
           ${state.counting ? '计数中…' : '精确计数'}
         </button>
       </div>
+
+      ${workspaceSection()}
 
       <div class="panel-section">
         <h3>分类账本 <em>${usage.count_method === 'count_tokens' || usage.count_method === 'fallback' || usage.count_method === 'http' ? '精确计数' : (usage.is_total_estimated ? '含本地估算' : 'API 锚点')}</em></h3>
@@ -541,6 +603,7 @@
     state.messages = [];
     state.usage = null;
     state.cost = null;
+    state.workspace = null;
     setPanel(false);
     renderMessages();
     setEmpty(true);
@@ -560,12 +623,17 @@
     state.sessionId = sessionId;
     state.usage = null;
     state.cost = null;
+    state.workspace = null;
     renderSessions();
     renderStatus();
     messagesEl.innerHTML = '';
     try {
       await loadHistory(sessionId);
-      await Promise.all([refreshUsage().catch(() => {}), refreshCost()]);
+      await Promise.all([
+        refreshUsage().catch(() => {}),
+        refreshCost(),
+        refreshWorkspace().catch(() => {}),
+      ]);
     } catch (err) {
       toast(`读取会话失败：${err.message}`);
     }
@@ -593,7 +661,12 @@
       });
       hideTyping();
       await loadHistory(state.sessionId);
-      await Promise.all([refreshUsage().catch(() => {}), refreshCost(), loadSessions()]);
+      await Promise.all([
+        refreshUsage().catch(() => {}),
+        refreshCost(),
+        refreshWorkspace().catch(() => {}),
+        loadSessions(),
+      ]);
       if (!state.messages.length && data.reply) {
         state.messages.push({ role: 'ai', content: data.reply });
         renderMessages();
@@ -651,9 +724,41 @@
   panelBody.addEventListener('click', async (event) => {
     const btn = event.target.closest('[data-action]');
     if (!btn) return;
+    const session = state.sessionId ? encodeURIComponent(state.sessionId) : '';
+    if (btn.dataset.action === 'add-dir') {
+      const field = panelBody.querySelector('#wsPath');
+      const value = field ? field.value.trim() : '';
+      if (!value || !session) return;
+      try {
+        state.workspace = await api(`/workspace/${session}/directories`, {
+          method: 'POST',
+          body: JSON.stringify({ path: value }),
+        });
+        renderPanel();
+        toast('已添加工作目录');
+      } catch (err) {
+        toast(`添加失败：${err.message}`);
+      }
+      return;
+    }
+    if (btn.dataset.action === 'rm-dir') {
+      const value = btn.dataset.path || '';
+      if (!session) return;
+      try {
+        state.workspace = await api(
+          `/workspace/${session}/directories?path=${encodeURIComponent(value)}`,
+          { method: 'DELETE' },
+        );
+        renderPanel();
+        toast('已移除工作目录');
+      } catch (err) {
+        toast(`移除失败：${err.message}`);
+      }
+      return;
+    }
     if (btn.dataset.action === 'refresh') {
       try {
-        await Promise.all([refreshUsage(), refreshCost()]);
+        await Promise.all([refreshUsage(), refreshCost(), refreshWorkspace()]);
         toast('已刷新');
       } catch (err) {
         toast(`刷新失败：${err.message}`);
@@ -675,6 +780,29 @@
         renderPanel();
       }
     }
+  });
+
+  panelBody.addEventListener('change', async (event) => {
+    const box = event.target.closest('#wsRestricted');
+    if (!box || !state.sessionId) return;
+    try {
+      state.workspace = await api(
+        `/workspace/${encodeURIComponent(state.sessionId)}/permissions`,
+        { method: 'POST', body: JSON.stringify({ restricted: box.checked }) },
+      );
+      renderPanel();
+      toast(box.checked ? '已开启 restricted' : '已关闭 restricted');
+    } catch (err) {
+      toast(`设置失败：${err.message}`);
+    }
+  });
+
+  panelBody.addEventListener('keydown', (event) => {
+    const field = event.target.closest('#wsPath');
+    if (!field || event.key !== 'Enter' || event.isComposing) return;
+    event.preventDefault();
+    const button = panelBody.querySelector('[data-action="add-dir"]');
+    if (button) button.click();
   });
 
   document.addEventListener('keydown', (event) => {
