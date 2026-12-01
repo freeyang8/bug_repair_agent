@@ -3,3 +3,5 @@
 pytest==9.2.0
 httpx==0.28.1
 deepeval==4.3.6
+# Windows 下 deepeval 的测试运行缓存需要共享文件锁（portalocker 的 win32 额外依赖）
+pywin32==312; sys_platform == "win32"
