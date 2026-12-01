@@ -127,5 +127,5 @@ git branch -D <分支名>
 - 运行时：Python 3.12，虚拟环境在 `.venv/`
 - 验证命令：`./.venv/Scripts/python.exe -m pytest -q`
 - 通过标准：全部通过，且跳过数不超过基线
-- 基线：`431 passed, 2 skipped`
+- 基线：`432 passed, 2 skipped`
 - 已忽略、绝不入库：`.env`（含密钥）、`.venv/`、`__pycache__/`、`.pytest_cache/`、`sessions/`、`agent_logging/`、`.screenshots/`
