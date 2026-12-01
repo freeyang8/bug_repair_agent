@@ -31,4 +31,18 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements-dev.txt
       - name: Run unit tests
-        run: python -m pytest -q
+        shell: bash
+        run: |
+          set +e
+          python -m pytest -q 2>&1 | tee pytest.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            # 失败用例写成 annotation，PR 的 Checks 里直接能看见是哪条、为什么
+            grep -E "^(FAILED|ERROR)" pytest.log | head -10 | while IFS= read -r line; do
+              echo "::error title=pytest::${line}"
+            done
+            echo "::group::assertion context"
+            grep -nE "^E  +|^FAILED" pytest.log | head -40
+            echo "::endgroup::"
+          fi
+          exit "$status"
