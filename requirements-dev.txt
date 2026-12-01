@@ -1,0 +1,5 @@
+# 测试与评估依赖
+-r requirements.txt
+pytest==9.2.0
+httpx==0.28.1
+deepeval==4.3.6
