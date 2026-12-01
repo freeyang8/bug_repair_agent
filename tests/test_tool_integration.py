@@ -140,4 +140,4 @@ def test_agent_loop_uses_runtime_tools():
 
     assert [tool.name for tool in agent_loop.TOOLS] == ["Read", "Write", "Edit"]
     assert agent_loop.TOOL_RUNTIME.registry.names() == ["Read", "Write", "Edit"]
-    assert agent_loop.TOOL_RUNTIME.describe()["exposed"] == ["Edit", "Read", "Write"]
+    assert agent_loop.TOOL_RUNTIME.describe()["exposed"] == ["Read", "Write", "Edit"]

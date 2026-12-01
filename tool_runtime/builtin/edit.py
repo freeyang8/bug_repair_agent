@@ -298,6 +298,7 @@ def build_definition(permissions: PermissionManager) -> ToolDefinition:
         backgrounding="never",
         remote_execution=False,
         deciding_input_fields=("file_path", "old_string", "new_string"),
+        priority=30,
         create=lambda context: EditInstance(definition, context, permissions),
     )
     return definition

@@ -195,6 +195,7 @@ def build_definition(permissions: PermissionManager) -> ToolDefinition:
         backgrounding="never",
         remote_execution=False,
         deciding_input_fields=("file_path", "content"),
+        priority=20,
         create=lambda context: WriteInstance(definition, context, permissions),
     )
     return definition
