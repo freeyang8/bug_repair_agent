@@ -1,6 +1,7 @@
 """把注册表里的工具暴露成 LangChain 工具；每次调用都经过 ToolDispatcher。"""
 from __future__ import annotations
 
+import contextvars
 import uuid
 from typing import Any, Callable, Sequence
 
@@ -39,6 +40,12 @@ def args_model_from_schema(name: str, schema: dict) -> type[BaseModel]:
     return model
 
 
+# 模型给出的 tool_call_id：在同一次调用内传给 dispatcher，保证 transcript 能对上
+_CURRENT_CALL_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "tool_call_id", default=None
+)
+
+
 class DispatcherTool(BaseTool):
     """LangChain 适配器：真正的校验/权限/执行都在 dispatcher 里。"""
 
@@ -50,9 +57,24 @@ class DispatcherTool(BaseTool):
     dispatcher: Any = None
     context_factory: Any = None
 
+    def run(self, tool_input, *args, **kwargs):
+        # langchain 的 _prep_run_args 会把 ToolCall.id 拆成 tool_call_id 传进来
+        call_id = kwargs.get("tool_call_id")
+        if call_id is None and isinstance(tool_input, dict):
+            call_id = tool_input.get("id")
+        token = _CURRENT_CALL_ID.set(call_id)
+        try:
+            return super().run(tool_input, *args, **kwargs)
+        finally:
+            _CURRENT_CALL_ID.reset(token)
+
     def _run(self, **kwargs) -> Any:
         context: ToolContext = self.context_factory()
-        tool_use = ToolUse(id=uuid.uuid4().hex, name=self.tool_name or self.name, input=kwargs)
+        tool_use = ToolUse(
+            id=_CURRENT_CALL_ID.get() or uuid.uuid4().hex,
+            name=self.tool_name or self.name,
+            input=kwargs,
+        )
         block = self.dispatcher.run(tool_use, context)
         if any(item.get("type") != "text" for item in block.content if isinstance(item, dict)):
             return block.content

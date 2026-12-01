@@ -164,3 +164,12 @@ def test_rule_pattern_matching_relative(tmp_path):
     target.parent.mkdir()
     assert manager.check_write("Write", (), target, ctx(tmp_path)).denied
     assert manager.check_write("Write", (), tmp_path / "public.txt", ctx(tmp_path)).allowed or True
+
+
+def test_leaf_symlink_guard_blocks_write(monkeypatch, tmp_path):
+    """Windows 上普通用户建不了符号链接，这里直接替换判定函数覆盖该分支。"""
+    monkeypatch.setattr("tool_runtime.permissions.is_leaf_symlink", lambda path: True)
+    manager = PermissionManager(mode="bypassPermissions")
+    result = manager.check_write("Write", (), tmp_path / "a.txt", ctx(tmp_path))
+    assert result.denied
+    assert result.reason == "symlink"

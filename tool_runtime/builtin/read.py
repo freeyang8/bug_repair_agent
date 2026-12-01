@@ -450,6 +450,7 @@ def build_definition(permissions: PermissionManager) -> ToolDefinition:
         backgrounding="never",
         remote_execution=False,
         deciding_input_fields=("file_path", "pages"),
+        priority=10,
         create=lambda context: ReadInstance(definition, context, permissions),
     )
     return definition

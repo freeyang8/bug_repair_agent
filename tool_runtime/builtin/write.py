@@ -125,12 +125,15 @@ class WriteInstance(BaseToolInstance):
                     "Cannot overwrite a file that was only partially read. Read the whole file first."
                 )
 
+        # 没有审核界面时，用 feature 开关表达"暂存提案、不落盘"的语义
+        staged = "stage_writes" in context.features
         try:
             outcome = write_transaction(
                 path,
                 build_new_text=lambda old_text, existed: content,
                 creates_folders=True,
                 check_existing=check_existing,
+                staged=staged,
                 tool_name="Write",
                 user_modified=self.user_modified,
             )
@@ -192,6 +195,7 @@ def build_definition(permissions: PermissionManager) -> ToolDefinition:
         backgrounding="never",
         remote_execution=False,
         deciding_input_fields=("file_path", "content"),
+        priority=20,
         create=lambda context: WriteInstance(definition, context, permissions),
     )
     return definition

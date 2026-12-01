@@ -109,7 +109,7 @@ def test_search_limit(tmp_path):
 def test_expose_all_tools_within_budget(tmp_path):
     runtime = _runtime(tmp_path)
     exposure = runtime.expose()
-    assert exposure.names == ["Edit", "Read", "Write"] or set(exposure.names) == {"Read", "Write", "Edit"}
+    assert exposure.names == ["Read", "Write", "Edit"]
     assert exposure.skipped == []
     assert exposure.chars <= exposure.budget_chars
 

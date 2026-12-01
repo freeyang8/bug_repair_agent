@@ -96,11 +96,17 @@ def build_default_runtime(
     features: Sequence[str] = (),
     additional_working_directories: Sequence = (),
     rules: Sequence = (),
+    content_policies: Sequence = (),
     approval=None,
     registry: ToolRegistry | None = None,
     register_builtins: bool = True,
 ) -> ToolRuntime:
-    permissions = PermissionManager(rules=rules, mode=permission_mode, restricted=restricted)
+    permissions = PermissionManager(
+        rules=rules,
+        mode=permission_mode,
+        restricted=restricted,
+        content_policies=content_policies,
+    )
     registry = registry or ToolRegistry()
     if register_builtins:
         for definition in build_builtin_definitions(permissions):

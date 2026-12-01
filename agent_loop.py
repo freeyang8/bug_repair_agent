@@ -1,14 +1,16 @@
+from pathlib import Path
 from typing import TypedDict, Annotated
 
 from langgraph.graph import StateGraph, END
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode, tools_condition
 from langchain_core.messages import AnyMessage, SystemMessage
-from langchain_core.tools import tool
 from langchain.chat_models import init_chat_model
 from langgraph.checkpoint.memory import InMemorySaver
 from dotenv import load_dotenv
 load_dotenv(override= True)
+
+from tool_runtime import build_default_runtime
 
 # ========== 1. 状态定义 ==========
 class AgentState(TypedDict):
@@ -19,18 +21,12 @@ class AgentState(TypedDict):
 # 需要环境变量：DEEPSEEK_API_KEY
 llm = init_chat_model("deepseek:deepseek-chat", temperature=0)
 
-# ========== 3. 工具定义 ==========
-@tool
-def tool1(query: str) -> str:
-    """示例工具1：根据输入返回处理结果。"""
-    return f"tool1 处理结果：{query}"
-
-@tool
-def tool2(query: str) -> str:
-    """示例工具2：根据输入返回处理结果。"""
-    return f"tool2 处理结果：{query}"
-
-TOOLS = [tool1, tool2]
+# ========== 3. 工具：统一由 Tool Runtime 注册与调度 ==========
+# 注册表里只有 Read / Write / Edit 三个内置文件工具；
+# 模型看到的是 LangChain 适配器，每次调用都会经过 ToolDispatcher
+# （解析 → Schema 校验 → 输入校验 → 权限 → Hook → 执行 → 结果映射 → Transcript）。
+TOOL_RUNTIME = build_default_runtime(cwd=Path(__file__).resolve().parent)
+TOOLS = TOOL_RUNTIME.tools
 
 # ========== 4. 思考节点 ==========
 SYSTEM_PROMPT = "你是一个智能助手，会思考、调用工具、可观察工具返回结果并对任务进行调整。"
@@ -62,6 +58,6 @@ app = builder.compile(checkpointer=InMemorySaver())
 if __name__ == "__main__":
     print(app.get_graph().draw_mermaid())
     config = {"configurable": {"thread_id": "local-test"}}
-    result = app.invoke({"messages": [("user", "你好，帮我看看 tool1 能做什么")]}, config)
+    result = app.invoke({"messages": [("user", "用 Read 看一下 实现步骤.log 的内容")]}, config)
     for m in result["messages"]:
         print(f"[{m.type}] {m.content}")

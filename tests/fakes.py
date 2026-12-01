@@ -73,11 +73,12 @@ def tool_bad(query: str) -> str:
 TOOLS = [tool_ok, tool_bad]
 
 
-def build_app(model: FakeChatModel):
+def build_app(model: FakeChatModel, tools=None):
     """与 agent_loop.py 同构的最小 ReAct 图（thought -> tools -> thought）。"""
+    toolset = list(tools) if tools is not None else TOOLS
 
     def thought_node(state, config):
-        resp = model.bind_tools(TOOLS).invoke(
+        resp = model.bind_tools(toolset).invoke(
             [SystemMessage(content="sys")] + state["messages"], config
         )
         return {"messages": [resp]}
@@ -87,7 +88,7 @@ def build_app(model: FakeChatModel):
 
     b = StateGraph(AgentState)
     b.add_node("thought", thought_node)
-    b.add_node("tools", ToolNode(TOOLS))
+    b.add_node("tools", ToolNode(toolset))
     b.set_entry_point("thought")
     b.add_conditional_edges("thought", tools_condition, {"tools": "tools", END: END})
     b.add_edge("tools", "thought")
