@@ -75,13 +75,18 @@ def decode_unicode_escapes(value: str) -> str:
 
 
 def find_match(text: str, old: str):
-    """返回 (实际使用的 old 文本, 出现次数)；没有匹配返回 None。"""
+    r"""返回 (实际使用的 old 文本, 出现次数)；没有匹配返回 None。
+
+    依次尝试：原文、\uXXXX 解码后的文本、以及把它们换成 CRLF 的版本
+    （Windows 上文件是 CRLF，而模型读到的是去掉换行的行文本，容易只给 LF）。
+    """
     if not old:
         return None
-    candidates = [old]
-    decoded = decode_unicode_escapes(old)
-    if decoded != old:
-        candidates.append(decoded)
+    candidates: list[str] = []
+    for base in (old, decode_unicode_escapes(old)):
+        for variant in (base, base.replace("\n", "\r\n") if "\r" not in base else base):
+            if variant not in candidates:
+                candidates.append(variant)
     for candidate in candidates:
         count = text.count(candidate)
         if count:
