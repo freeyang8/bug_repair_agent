@@ -7,15 +7,20 @@ from __future__ import annotations
 
 import functools
 import shutil
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
 from deepeval.test_case import ToolCall
 
-from agent_loop import app
-
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+# deepeval/pytest 的入口不会把 CWD 加进 sys.path，这里显式补上项目根
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from agent_loop import app  # noqa: E402  (必须在 sys.path 调整之后)
+
 WORKSPACE = PROJECT_ROOT / "eval_workspace"
 WORKSPACE_PREFIX = "eval_workspace/"
 
