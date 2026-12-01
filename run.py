@@ -1,20 +1,28 @@
-"""CLI 入口：解析日志相关参数后启动 uvicorn。
+"""CLI 入口：解析日志与工作空间参数后启动 uvicorn。
 
 不带任何参数时行为与 `uvicorn server:api` 一致（三层日志默认全部关闭，Transcript 始终记录）。
+工作空间参数通过环境变量传给服务进程：`uvicorn.run("server:api")` 会按字符串再导入一次模块，
+进程内全局变量在 reload / 子进程场景下会丢，环境变量在两种启动方式下一致。
 """
 import argparse
+import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import agent_logging  # noqa: E402
+from workspace import config as workspace_config  # noqa: E402
+
+# 与 tool_runtime.types.PERMISSION_MODES 保持一致（tests/test_run_cli.py 有守护用例）
+PERMISSION_MODES = ("default", "acceptEdits", "plan", "dontAsk", "auto", "bypassPermissions")
+TRUST_STATUSES = ("trusted", "untrusted", "unknown")
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bug_repair_agent",
-        description="ReAct Agent 服务（Transcript / Debug Log / Error Log 三层日志）",
+        description="ReAct Agent 服务（Transcript / Debug Log / Error Log 三层日志 + Workspace）",
     )
     parser.add_argument(
         "--debug",
@@ -35,9 +43,69 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--debug-file", default=None, metavar="PATH", help="指定 Debug Log 文件")
     parser.add_argument("--hard-fail", action="store_true", help="日志内部错误直接抛出（测试用）")
+    parser.add_argument(
+        "--cwd",
+        default=None,
+        metavar="PATH",
+        help="初始工作目录（默认项目根目录）；original_cwd 仍记录进程启动目录",
+    )
+    parser.add_argument(
+        "--add-dir",
+        dest="add_dir",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="追加一个工作目录（可重复），等价于运行时 /add-dir",
+    )
+    parser.add_argument(
+        "--restricted",
+        action="store_true",
+        help="只允许在工作目录内读写（工作目录外的读写一律拒绝）",
+    )
+    parser.add_argument(
+        "--permission-mode",
+        dest="permission_mode",
+        default=None,
+        choices=PERMISSION_MODES,
+        help="权限模式（默认 acceptEdits）",
+    )
+    parser.add_argument(
+        "--trust",
+        default=None,
+        choices=TRUST_STATUSES,
+        help="项目可信状态：只有 trusted 才采纳项目级配置与 Hooks",
+    )
+    parser.add_argument(
+        "--untrust",
+        dest="trust",
+        action="store_const",
+        const="untrusted",
+        help="等价于 --trust untrusted",
+    )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     return parser
+
+
+def _absolute(path: str) -> str:
+    return str(Path(path).expanduser().resolve())
+
+
+def apply_workspace_env(args) -> None:
+    """把 CLI 参数落成环境变量，由 server 的 lifespan 读取。"""
+    os.environ.setdefault(workspace_config.ENV_ORIGINAL_CWD, os.getcwd())
+    if args.cwd:
+        os.environ[workspace_config.ENV_CWD] = _absolute(args.cwd)
+    if args.add_dir:
+        os.environ[workspace_config.ENV_ADD_DIRS] = os.pathsep.join(
+            _absolute(item) for item in args.add_dir
+        )
+    if args.restricted:
+        os.environ[workspace_config.ENV_RESTRICTED] = "1"
+    if args.permission_mode:
+        os.environ[workspace_config.ENV_PERMISSION_MODE] = args.permission_mode
+    if args.trust:
+        os.environ[workspace_config.ENV_TRUST] = args.trust
 
 
 def main(argv=None) -> int:
@@ -48,6 +116,7 @@ def main(argv=None) -> int:
         debug_file=args.debug_file,
         hard_fail=args.hard_fail,
     )
+    apply_workspace_env(args)
     import uvicorn
 
     uvicorn.run("server:api", host=args.host, port=args.port, workers=1)
