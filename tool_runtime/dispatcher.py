@@ -267,6 +267,7 @@ class ToolDispatcher:
         tool_use: ToolUse,
     ) -> dict:
         schema = load_schema(definition)
+        payload = self._prune_optional_nulls(payload, schema.input_schema)
         errors = validate_against_schema(schema.input_schema, payload)
         if errors:
             raise ValidationError("Input validation failed: " + "; ".join(errors))
@@ -281,6 +282,16 @@ class ToolDispatcher:
                 details=validation.details,
             )
         return dict(payload)
+
+    @staticmethod
+    def _prune_optional_nulls(payload: dict, schema: dict) -> dict:
+        """可选参数传 null 等同于没传：LangChain 的 args 模型会把缺省字段填成 None。"""
+        required = set((schema or {}).get("required") or [])
+        return {
+            key: value
+            for key, value in (payload or {}).items()
+            if not (value is None and key not in required)
+        }
 
     def _ask(
         self, tool_use: ToolUse, permission: PermissionResult, context: ToolContext
