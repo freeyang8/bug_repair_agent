@@ -10,8 +10,14 @@ concurrency:
 
 jobs:
   pytest:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    runs-on: ${{ matrix.os }}
+    # 项目实际跑在 Windows，同时保留 Linux 覆盖（POSIX 路径语义、符号链接）
+    # Windows runner 更慢，超时放宽到 20 分钟
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     env:
       # 快速套件不联网；构造 ChatDeepSeek 只需要"有个 key"。假密钥让 fork PR 也能跑
       DEEPSEEK_API_KEY: ci-dummy-not-a-real-key
