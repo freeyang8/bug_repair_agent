@@ -11,3 +11,4 @@ __pycache__/
 sessions/
 .screenshots/
 eval_workspace/
+.deepeval/
