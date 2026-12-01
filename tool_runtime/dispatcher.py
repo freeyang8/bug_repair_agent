@@ -286,9 +286,10 @@ class ToolDispatcher:
         self, tool_use: ToolUse, permission: PermissionResult, context: ToolContext
     ) -> PermissionResult:
         if self.approval is None:
-            return PermissionResult.deny(
+            # 没有审批通道 → 明确告诉调用方"需要授权"，而不是伪装成被拒绝
+            raise PermissionRequired(
                 permission.message or f"Tool {tool_use.name} requires approval.",
-                reason="approval_unavailable",
+                details={"reason": permission.reason or "approval_unavailable"},
             )
         try:
             decision = self.approval(tool_use, permission, context)
