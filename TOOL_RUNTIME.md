@@ -15,14 +15,14 @@ tool_runtime/
 ├── registry.py       工具注册表：UUID、name、aliases、namespace、启用门控、冲突检查
 ├── lazy.py           惰性 Schema：description / prompt / inputSchema / outputSchema + 缓存
 ├── discovery.py      ToolSearch：关键词、select:、tool_reference、预算、曝光
-├── paths.py          统一路径层：绝对化、真实路径、多种拼写、工作目录边界
-├── permissions.py    allow / ask / deny、敏感路径、符号链接、内容感知策略
+├── paths.py          兼容层：路径实现已上移到 workspace/paths.py（唯一一份）
+├── permissions.py    allow / ask / deny、敏感路径、符号链接、工作目录边界、内容感知
 ├── filestate.py      readFileState、writePermissionStash、路径级文件锁、文件历史
-├── write_txn.py      Write/Edit 共用写事务：锁 → 快照 → 读 → 查 → 写 → 状态 → LSP
+├── write_txn.py      Write/Edit 共用写事务：锁 → 快照 → 读 → 查 → 写事务前复查 → 原子写
 ├── hooks.py          PreToolUse / PostToolUse / PostToolUseFailure / PostToolBatch
 ├── dispatcher.py     统一调度：解析 → 校验 → 权限 → Hook → 执行 → 结果 → Transcript
 ├── results.py        结果预算、截断、超大结果持久化、tool_result 块
-├── runtime.py        装配（Registry + Discovery + Dispatcher + 权限 + 上下文）
+├── runtime.py        装配（Registry + Discovery + Dispatcher + 权限 + Workspace + 上下文）
 ├── agent_bridge.py   LangChain 适配器（保留模型给的 tool_call_id）
 └── builtin/
     ├── common.py     基类、文件类型识别、行号格式化、读后写门禁
@@ -31,8 +31,9 @@ tool_runtime/
     └── edit.py       Edit
 ```
 
-`compaction/`、`token_management/`、`agent_logging/` 与 Tool Runtime 平级，互不侵入：
-Tool Runtime 只调用 `agent_logging.recordTranscript / logForDebugging / redactDeep`。
+`workspace/`、`compaction/`、`token_management/`、`agent_logging/` 与 Tool Runtime 平级，互不侵入：
+Tool Runtime 只调用 `agent_logging.recordTranscript / logForDebugging / redactDeep`，
+工作根与访问限制一律从 `ToolContext`（由 Workspace Manager 生成）读取。详见 `WORKSPACE.md`。
 
 ---
 
@@ -91,7 +92,9 @@ Tool Runtime 只调用 `agent_logging.recordTranscript / logForDebugging / redac
 - `bypassPermissions` 不能绕过敏感路径与符号链接检查。
 - 内容策略（`content_policies`）可在放行前改写 `content` / `new_string`，改写结果会重新校验。
 
-权限模式：`default` / `acceptEdits`（默认，工作目录内自动接受编辑）/ `plan`（拒绝写入）/ `bypassPermissions`。
+权限模式：`default` / `acceptEdits`（默认，工作目录内自动接受编辑）/ `plan`（拒绝写入）/
+`dontAsk`（需要询问的一律拒绝）/ `auto`（工作目录内等同 acceptEdits）/
+`bypassPermissions`（跳过普通交互确认，但不跳过敏感路径、叶子符号链接与工作根边界）。
 
 ---
 
@@ -113,15 +116,19 @@ Tool Runtime 只调用 `agent_logging.recordTranscript / logForDebugging / redac
 - Dispatcher：统一校验、权限、四类 Hook、结构化错误、`tool_use_id` 关联、批量并发
 - ResultManager：字符预算、截断预览、超大结果落盘（`<home>/tool_results/<session>/<tool_use_id>.json`）
 - 路径层 / 权限层 / readFileState / writePermissionStash / 路径级文件锁 / 文件历史
+- Workspace 接入：工作根来自 `ToolContext`（cwd + 追加目录），restricted 与两个 block 开关
+  按会话生效；写入前在 `atomic_write` 之前二次复查权限与路径身份
 - 共用写事务：原子写、编码与换行保留、写前快照、写后状态、LSP 钩子、structuredPatch
 - Read / Write / Edit 全部验收项
 
 **部分实现（接口已就位，无配套基础设施）**
+- OS Sandbox：只有适配接口与能力报告（`available=False`），没有可执行的系统级隔离
 - `staged`：通过 `ToolContext.features={"stage_writes"}` 触发，返回 `staged: true` 且不落盘；
   项目没有审核 UI，接受/修改后的落盘流程未实现
 - LSP：`set_lsp_notifier()` 可注入，默认 `NullLspNotifier`；未接真实语言服务器
 - `userModified`：由权限层改写内容时置位；没有交互式编辑对话框
 - 远程执行 / 后台执行：字段保留，全部为 `remote_execution=false`、`backgrounding="never"`
+- TOCTOU：落盘前复查可收窄窗口，但未使用目录句柄，残余竞态未消除
 
 **未实现（本任务范围外）**
 - Bash / MCP / 插件 / Task / Agent 工具
