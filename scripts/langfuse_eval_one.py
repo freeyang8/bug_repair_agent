@@ -194,6 +194,8 @@ def main(argv=None) -> int:
                             f"{args.release}-{scenario['id']}-{iteration}",
                             handler,
                         )
+                    # 根跨度要显式写 output，否则 trace 顶部会显示 undefined
+                    client.update_current_span(output=reply or "(empty reply)")
                 duration_ms = int((time.perf_counter() - started) * 1000)
                 usage = _usage_of(messages)
                 cost, tier = _cost_of(usage)
