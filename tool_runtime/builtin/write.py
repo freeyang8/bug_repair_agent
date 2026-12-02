@@ -127,6 +127,12 @@ class WriteInstance(BaseToolInstance):
 
         # 没有审核界面时，用 feature 开关表达"暂存提案、不落盘"的语义
         staged = "stage_writes" in context.features
+
+        def pre_write(target) -> None:
+            """落盘前复查：权限与路径身份在两次检查之间可能已经变化。"""
+            if self.permissions is not None:
+                self.permissions.verify_write_target(target, context)
+
         try:
             outcome = write_transaction(
                 path,
@@ -136,6 +142,7 @@ class WriteInstance(BaseToolInstance):
                 staged=staged,
                 tool_name="Write",
                 user_modified=self.user_modified,
+                pre_write_check=pre_write,
             )
         except Exception as exc:  # noqa: BLE001 - 统一转成工具错误码
             return ToolResult.error(getattr(exc, "code", "execution_error"), str(exc))

@@ -12,3 +12,9 @@ sessions/
 .screenshots/
 eval_workspace/
 .deepeval/
+
+# pytest 临时目录（避免写到系统 Temp）
+.pytest_tmp/
+
+# 指标对比的临时 worktree 与产物
+.metrics/

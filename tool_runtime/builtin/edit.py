@@ -218,6 +218,11 @@ class EditInstance(BaseToolInstance):
             if find_match(old_text, old) is None:
                 raise StringNotFoundError("String to replace not found in file.")
 
+        def pre_write(target) -> None:
+            """落盘前复查：权限与路径身份在两次检查之间可能已经变化。"""
+            if self.permissions is not None:
+                self.permissions.verify_write_target(target, context)
+
         try:
             outcome = write_transaction(
                 path,
@@ -226,6 +231,7 @@ class EditInstance(BaseToolInstance):
                 check_existing=check_existing,
                 tool_name="Edit",
                 user_modified=self.user_modified,
+                pre_write_check=pre_write,
             )
         except Exception as exc:  # noqa: BLE001
             return ToolResult.error(getattr(exc, "code", "execution_error"), str(exc))

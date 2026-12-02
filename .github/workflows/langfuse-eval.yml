@@ -1,0 +1,93 @@
+name: Langfuse 合并前后对比
+
+# 手动触发。默认 base=main，head=当前分支，每个场景跑 3 轮。
+# 一次运行约 36 次对话 + 裁判调用（6 场景 × 3 轮 × 2 版本），会产生真实费用。
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: 合并前 ref
+        default: main
+        required: true
+      head:
+        description: 合并后 ref（留空=触发时所在分支）
+        default: ""
+        required: false
+      repeat:
+        description: 每个场景重复次数
+        default: "3"
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: langfuse-eval-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # 三个 Langfuse 值可以放 secrets，也可以放 vars（同名即可）
+      LANGFUSE_PUBLIC_KEY: ${{ secrets.LANGFUSE_PUBLIC_KEY }}
+      LANGFUSE_SECRET_KEY: ${{ secrets.LANGFUSE_SECRET_KEY }}
+      LANGFUSE_BASE_URL: ${{ secrets.LANGFUSE_BASE_URL }}
+      DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+      DEEPEVAL_TELEMETRY_OPT_OUT: "1"
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # worktree 需要能检出 base 与 head，浅克隆会让 git worktree add 失败
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Preflight secrets
+        run: |
+          missing=""
+          for key in LANGFUSE_PUBLIC_KEY LANGFUSE_SECRET_KEY LANGFUSE_BASE_URL DEEPSEEK_API_KEY; do
+            if [ -z "${!key}" ]; then missing="$missing $key"; fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::error title=缺少 secrets::${missing}"
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Run comparison
+        run: |
+          head_ref="${{ inputs.head }}"
+          if [ -z "$head_ref" ]; then head_ref="${GITHUB_REF_NAME}"; fi
+          echo "对比 ${BASE_REF} → ${head_ref}，每场景 ${REPEAT} 轮"
+          python scripts/langfuse_compare.py \
+            --base "${BASE_REF}" \
+            --head "${head_ref}" \
+            --repeat "${REPEAT}"
+        env:
+          BASE_REF: ${{ inputs.base }}
+          REPEAT: ${{ inputs.repeat }}
+
+      - name: Publish summary
+        if: always()
+        run: |
+          if [ -f .metrics/langfuse/report.md ]; then
+            cat .metrics/langfuse/report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: langfuse-report
+          path: |
+            .metrics/langfuse/report.md
+            .metrics/langfuse/report.json
+            .metrics/langfuse/*.json
+          if-no-files-found: warn

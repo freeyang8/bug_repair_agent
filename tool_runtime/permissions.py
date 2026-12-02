@@ -1,6 +1,13 @@
 """统一权限层：deny / ask / allow、敏感路径、符号链接、工作目录边界、内容感知。
 
-Read 走 check_read；Write/Edit 走 check_write（内容感知时用 check_tool_write）。
+与 Workspace 的分工：
+  - 工作根集合（cwd + 追加目录）来自 `ToolContext`，由 Workspace Manager 提供
+  - 边界判定复用 `workspace.boundary`（真实路径 + 全部拼写，不用字符串前缀）
+  - 敏感路径即使落在工作根内也拒绝：Agent 自己的状态目录、会话文件、凭据
+
+判定顺序固定：deny 规则 → 敏感路径 → 叶子符号链接 → plan → 边界 → ask 规则 →
+allow 规则 → 权限模式。allow 规则不能绕过 restricted / block_* 这类硬边界，
+bypassPermissions 也不能绕过敏感路径与符号链接。
 """
 from __future__ import annotations
 
@@ -10,19 +17,25 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
-from .paths import escapes_working_directory, is_leaf_symlink, is_within, normalize_for_match, relative_to_roots, to_posix
-from .types import PERMISSION_MODES, PermissionResult, ToolContext, ToolDefinition, ToolUse
-
-DEFAULT_SENSITIVE_PATTERNS: tuple[str, ...] = (
-    "**/.ssh/**",
-    "**/.aws/**",
-    "**/.gnupg/**",
-    "**/.kube/config",
-    "**/id_rsa",
-    "**/id_ed25519",
-    "**/.netrc",
-    "**/credentials.json",
+from workspace.audit import recordWorkspaceAudit
+from workspace.boundary import (
+    DEFAULT_SENSITIVE_PATTERNS,
+    READ_HINT,
+    WRITE_HINT,
+    dynamicSensitivePatterns,
+    matchesSensitive,
 )
+from workspace.paths import canonical_path
+
+from .errors import PermissionDenied
+from .paths import (
+    escapes_working_directory,
+    is_leaf_symlink,
+    normalize_for_match,
+    relative_to_roots,
+    to_posix,
+)
+from .types import PERMISSION_MODES, PermissionResult, ToolContext, ToolDefinition, ToolUse
 
 
 @dataclass(frozen=True)
@@ -83,6 +96,8 @@ class PermissionManager:
         self.restricted = bool(restricted)
         self.block_reads_outside = bool(block_reads_outside)
         self.block_writes_outside = bool(block_writes_outside)
+        # 显式传入 patterns 表示"完全替换默认策略"，此时不追加运行时敏感目录
+        self._dynamic_sensitive = sensitive_patterns is None
         self.sensitive_patterns = tuple(
             DEFAULT_SENSITIVE_PATTERNS if sensitive_patterns is None else sensitive_patterns
         )
@@ -115,17 +130,14 @@ class PermissionManager:
             return rule
         return None
 
+    def _patterns(self) -> tuple[str, ...]:
+        if not self._dynamic_sensitive:
+            return self.sensitive_patterns
+        return self.sensitive_patterns + dynamicSensitivePatterns()
+
     def is_sensitive(self, path) -> bool:
-        candidates = [normalize_for_match(path)]
-        raw = str(path).replace("\\", "/")
-        candidates.append(raw.lower() if os.name == "nt" else raw)
-        for pattern in self.sensitive_patterns:
-            normalized = pattern.replace("\\", "/")
-            if os.name == "nt":
-                normalized = normalized.lower()
-            if any(fnmatch.fnmatch(candidate, normalized) for candidate in candidates):
-                return True
-        return False
+        """原始路径、规范化路径、真实路径、文件名都参与匹配（防符号链接绕过）。"""
+        return matchesSensitive(path, self._patterns())
 
     # ---------------------------------------------------------- 读权限
 
@@ -139,35 +151,75 @@ class PermissionManager:
         roots = context.roots()
         rule = self._match_rule("deny", name, aliases, path, roots)
         if rule is not None:
-            return PermissionResult.deny(
-                f"Permission to read {path} has been denied by rule.", rule=str(rule), reason="deny_rule"
+            return self._finish(
+                PermissionResult.deny(
+                    f"Permission to read {path} has been denied by rule.",
+                    rule=str(rule),
+                    reason="deny_rule",
+                ),
+                context,
+                name,
+                path,
+                "read",
             )
         if self.is_sensitive(path):
-            return PermissionResult.deny(
-                f"Reading sensitive path is not allowed: {path}", reason="sensitive_path"
+            return self._finish(
+                PermissionResult.deny(
+                    f"Reading sensitive path is not allowed: {path}", reason="sensitive_path"
+                ),
+                context,
+                name,
+                path,
+                "read",
             )
         outside = escapes_working_directory(path, roots)
-        if outside and (context.restricted or self.restricted or self.block_reads_outside):
-            return PermissionResult.deny(
-                f"Reading outside the working directory is blocked: {path}",
-                reason="outside_working_directory",
+        if outside and self._read_blocked(context):
+            return self._finish(
+                PermissionResult.deny(
+                    f"Reading outside the working directory is blocked: {path} {READ_HINT}",
+                    reason="outside_working_directory",
+                ),
+                context,
+                name,
+                path,
+                "read",
             )
 
         ask_rule = self._match_rule("ask", name, aliases, path, roots)
         if ask_rule is not None:
-            return PermissionResult.ask(
-                f"Reading {path} requires approval.", reason="ask_rule"
+            return self._finish(
+                PermissionResult.ask(f"Reading {path} requires approval.", reason="ask_rule"),
+                context,
+                name,
+                path,
+                "read",
             )
         allow_rule = self._match_rule("allow", name, aliases, path, roots)
         if allow_rule is not None:
-            return PermissionResult.allow(reason="allow_rule")
+            return self._finish(
+                PermissionResult.allow(reason="allow_rule"), context, name, path, "read"
+            )
         if context.permission_mode == "bypassPermissions":
-            return PermissionResult.allow(reason="bypass")
+            return self._finish(
+                PermissionResult.allow(reason="bypass"), context, name, path, "read"
+            )
         if not outside:
-            return PermissionResult.allow(reason="inside_working_directory")
-        return PermissionResult.ask(
-            f"Reading outside the working directory requires approval: {path}",
-            reason="outside_working_directory",
+            return self._finish(
+                PermissionResult.allow(reason="inside_working_directory"),
+                context,
+                name,
+                path,
+                "read",
+            )
+        return self._finish(
+            PermissionResult.ask(
+                f"Reading outside the working directory requires approval: {path} {READ_HINT}",
+                reason="outside_working_directory",
+            ),
+            context,
+            name,
+            path,
+            "read",
         )
 
     # ---------------------------------------------------------- 写权限
@@ -185,43 +237,113 @@ class PermissionManager:
         roots = context.roots()
         rule = self._match_rule("deny", name, aliases, path, roots)
         if rule is not None:
-            return PermissionResult.deny(
-                f"Permission to modify {path} has been denied by rule.", rule=str(rule), reason="deny_rule"
+            return self._finish(
+                PermissionResult.deny(
+                    f"Permission to modify {path} has been denied by rule.",
+                    rule=str(rule),
+                    reason="deny_rule",
+                ),
+                context,
+                name,
+                path,
+                "write",
             )
         if self.is_sensitive(path):
-            return PermissionResult.deny(
-                f"Modifying sensitive path is not allowed: {path}", reason="sensitive_path"
+            return self._finish(
+                PermissionResult.deny(
+                    f"Modifying sensitive path is not allowed: {path}", reason="sensitive_path"
+                ),
+                context,
+                name,
+                path,
+                "write",
             )
         if is_leaf_symlink(path):
-            return PermissionResult.deny(
-                f"Refusing to write through a symbolic link: {path}", reason="symlink"
+            return self._finish(
+                PermissionResult.deny(
+                    f"Refusing to write {path}: it is a symbolic link. "
+                    "Write to the link's target path instead, or remove the link first.",
+                    reason="symlink",
+                ),
+                context,
+                name,
+                path,
+                "write",
             )
         if context.is_plan_mode:
-            return PermissionResult.deny(
-                "Plan mode does not allow file modifications.", reason="plan_mode"
+            return self._finish(
+                PermissionResult.deny(
+                    "Plan mode does not allow file modifications.", reason="plan_mode"
+                ),
+                context,
+                name,
+                path,
+                "write",
             )
         outside = escapes_working_directory(path, roots)
-        if outside and (context.restricted or self.restricted or self.block_writes_outside):
-            return PermissionResult.deny(
-                f"Writing outside the working directory is blocked: {path}",
-                reason="outside_working_directory",
+        if outside and self._write_blocked(context):
+            return self._finish(
+                PermissionResult.deny(
+                    f"Writing outside the working directory is blocked: {path} {WRITE_HINT}",
+                    reason="outside_working_directory",
+                ),
+                context,
+                name,
+                path,
+                "write",
             )
 
         ask_rule = self._match_rule("ask", name, aliases, path, roots)
         if ask_rule is not None:
-            return PermissionResult.ask(
-                f"Modifying {path} requires approval.", reason="ask_rule"
+            return self._finish(
+                PermissionResult.ask(f"Modifying {path} requires approval.", reason="ask_rule"),
+                context,
+                name,
+                path,
+                "write",
             )
         allow_rule = self._match_rule("allow", name, aliases, path, roots)
         if allow_rule is not None:
-            return PermissionResult.allow(reason="allow_rule")
+            return self._finish(
+                PermissionResult.allow(reason="allow_rule"), context, name, path, "write"
+            )
         if context.permission_mode == "bypassPermissions":
-            return PermissionResult.allow(reason="bypass")
-        if context.permission_mode == "acceptEdits" and not outside:
-            return PermissionResult.allow(reason="accept_edits")
-        return PermissionResult.ask(
-            f"Modifying {path} requires approval.", reason="default_write"
+            return self._finish(
+                PermissionResult.allow(reason="bypass"), context, name, path, "write"
+            )
+        if context.permission_mode in ("acceptEdits", "auto") and not outside:
+            return self._finish(
+                PermissionResult.allow(reason="accept_edits"), context, name, path, "write"
+            )
+        message = f"Modifying {path} requires approval."
+        if outside:
+            message += " " + WRITE_HINT
+        return self._finish(
+            PermissionResult.ask(message, reason="default_write"),
+            context,
+            name,
+            path,
+            "write",
         )
+
+    # ---------------------------------------------------------- 写入前复查（收窄 TOCTOU）
+
+    def verify_write_target(self, path, context: ToolContext) -> None:
+        """落盘前再判一次：符号链接或路径身份可能在两次检查之间被替换。
+
+        只认硬性拒绝。已经拿到授权的 ask 不会重复追问，
+        但敏感路径、deny 规则、plan 模式、restricted 边界仍然会拦住。
+        """
+        result = self.check_write("Write", (), path, context)
+        if result.denied:
+            raise PermissionDenied(
+                result.message or "Permission denied",
+                details={
+                    "reason": result.reason,
+                    "rule": result.rule,
+                    "stage": "pre_write_recheck",
+                },
+            )
 
     # ---------------------------------------------------------- 内容感知
 
@@ -233,7 +355,7 @@ class PermissionManager:
         context: ToolContext,
         tool_use: ToolUse,
     ) -> PermissionResult:
-        """kIe 的职责：先判路径写权限，再让内容策略参与判定/改写。"""
+        """先判路径写权限，再让内容策略参与判定/改写。"""
         path_text = definition.path_for(payload, context)
         if path_text is None:
             return PermissionResult.allow(reason="no_path")
@@ -278,3 +400,62 @@ class PermissionManager:
 
     def roots_summary(self, context: ToolContext) -> list[str]:
         return [str(root) for root in context.roots()]
+
+    # ---------------------------------------------------------- 内部
+
+    def _read_blocked(self, context: ToolContext) -> bool:
+        return bool(
+            context.restricted
+            or self.restricted
+            or self.block_reads_outside
+            or context.block_reads_outside
+        )
+
+    def _write_blocked(self, context: ToolContext) -> bool:
+        return bool(
+            context.restricted
+            or self.restricted
+            or self.block_writes_outside
+            or context.block_writes_outside
+        )
+
+    def _finish(
+        self,
+        result: PermissionResult,
+        context: ToolContext,
+        tool: str,
+        path,
+        access: str,
+    ) -> PermissionResult:
+        """统一收口：dontAsk 语义 + 审计。"""
+        if result.needs_approval and context.permission_mode == "dontAsk":
+            result = PermissionResult.deny(
+                f"{tool} is not pre-approved and permission mode is dontAsk: {path}",
+                reason="dont_ask",
+            )
+        self._audit(result, context, tool, path, access)
+        return result
+
+    @staticmethod
+    def _audit(
+        result: PermissionResult, context: ToolContext, tool: str, path, access: str
+    ) -> None:
+        session_id = getattr(context, "session_id", None)
+        if not session_id:
+            return
+        decision = "allow" if result.allowed else ("deny" if result.denied else "ask")
+        try:
+            recordWorkspaceAudit(
+                session_id,
+                "path_access_decided",
+                tool=tool,
+                requested_path=str(path),
+                canonical_path=str(canonical_path(path)),
+                decision=decision,
+                reason=result.reason or result.behavior,
+                matched_rule=result.rule,
+                restricted=bool(getattr(context, "restricted", False)),
+                source=access,
+            )
+        except Exception:
+            pass

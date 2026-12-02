@@ -31,8 +31,28 @@ TOOLS = TOOL_RUNTIME.tools
 # ========== 4. 思考节点 ==========
 SYSTEM_PROMPT = "你是一个智能助手，会思考、调用工具、可观察工具返回结果并对任务进行调整。"
 
+# Workspace 段落每次模型调用现取：不写进消息历史，压缩也压不掉，模型无法自行扩大范围
+_workspace_prompt_provider = None
+
+
+def setWorkspacePromptProvider(provider) -> None:
+    """注册"当前会话的工作空间说明"提供者（由 server 装配）。"""
+    global _workspace_prompt_provider
+    _workspace_prompt_provider = provider
+
+
+def buildSystemPrompt() -> str:
+    if _workspace_prompt_provider is None:
+        return SYSTEM_PROMPT
+    try:
+        block = str(_workspace_prompt_provider() or "").strip()
+    except Exception:  # noqa: BLE001 - 取不到工作空间信息不能影响对话
+        return SYSTEM_PROMPT
+    return f"{SYSTEM_PROMPT}\n\n{block}" if block else SYSTEM_PROMPT
+
+
 def thought_node(state: AgentState) -> dict:
-    messages = [SystemMessage(content=SYSTEM_PROMPT)] + state["messages"]
+    messages = [SystemMessage(content=buildSystemPrompt())] + state["messages"]
     response = llm.bind_tools(TOOLS).invoke(messages)
     return {"messages": [response]}
 

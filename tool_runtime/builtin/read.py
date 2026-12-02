@@ -82,6 +82,19 @@ READ_OUTPUT_SCHEMA = {
 }
 
 
+def _sandbox_reject(path) -> ToolResult | None:
+    """系统级沙箱兜底：当前平台未接入时适配器是 no-op，拒绝时返回 sandbox_violation。"""
+    try:
+        from workspace import checkSandbox
+    except ImportError:
+        return None
+    try:
+        checkSandbox(path, "read")
+    except Exception as exc:  # noqa: BLE001 - 沙箱拒绝要变成结构化错误
+        return ToolResult.error(getattr(exc, "code", "execution_error"), str(exc))
+    return None
+
+
 def parse_pages_spec(spec: str, total_pages: int | None = None) -> list[int]:
     if not _PAGES_RE.match(str(spec or "")):
         raise ValueError(f"Invalid pages format: {spec!r}. Use '1-5' or '3,7'.")
@@ -157,6 +170,10 @@ class ReadInstance(BaseToolInstance):
             return ToolResult.error("is_directory", f"Path is a directory, not a file: {path}")
         if not path.is_file():
             return ToolResult.error("validation_error", f"Path is not a regular file: {path}")
+
+        rejected = _sandbox_reject(path)
+        if rejected is not None:
+            return rejected
 
         kind = describe_kind(path)
         if kind == "image":

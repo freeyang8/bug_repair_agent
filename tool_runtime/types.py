@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
-PERMISSION_MODES = ("default", "acceptEdits", "plan", "bypassPermissions")
+PERMISSION_MODES = ("default", "acceptEdits", "plan", "dontAsk", "auto", "bypassPermissions")
 BACKGROUNDING_MODES = ("never", "self", "detach")
 SOURCES = ("builtin", "mcp", "plugin", "agent")
 PERMISSION_BEHAVIORS = ("allow", "ask", "deny")
@@ -14,7 +14,11 @@ PERMISSION_BEHAVIORS = ("allow", "ask", "deny")
 
 @dataclass
 class ToolContext:
-    """一次工具执行所处的环境（不是全局单例）。"""
+    """一次工具执行所处的环境（不是全局单例）。
+
+    cwd / additional_working_directories / restricted 由 Workspace 提供；
+    block_* 是"工作目录外读写"的会话级开关，和 restricted 独立生效。
+    """
 
     cwd: Path
     additional_working_directories: tuple[Path, ...] = ()
@@ -24,12 +28,19 @@ class ToolContext:
     turn_id: str | None = None
     features: frozenset[str] = frozenset()
     saves_text_as_sent: bool = False
+    original_cwd: Path | None = None
+    trust_status: str = "unknown"
+    block_reads_outside: bool = False
+    block_writes_outside: bool = False
+    workspace: Any = None
 
     def __post_init__(self) -> None:
         self.cwd = Path(self.cwd).expanduser().absolute()
         self.additional_working_directories = tuple(
             Path(item).expanduser().absolute() for item in self.additional_working_directories
         )
+        if self.original_cwd is not None:
+            self.original_cwd = Path(self.original_cwd).expanduser().absolute()
         if self.permission_mode not in PERMISSION_MODES:
             raise ValueError(f"unknown permission mode: {self.permission_mode!r}")
 

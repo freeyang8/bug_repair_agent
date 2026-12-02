@@ -1,4 +1,8 @@
-"""FastAPI 服务层：HTTP 接口 + 会话状态管理 + 跨域配置 + 前端页面"""
+"""FastAPI 服务层：HTTP 接口 + 会话状态管理 + 跨域配置 + 前端页面
+
+工作空间在这里装配：一个会话一个 Workspace Context，
+由 WorkspaceManager 持有，工具通过 ToolContext 拿到副本。
+"""
 import json
 import threading
 import time
@@ -7,7 +11,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import FastAPI, Header, HTTPException, Response
+from fastapi import FastAPI, Header, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -17,16 +21,34 @@ import agent_logging
 import compaction
 import session_store
 import token_management as tm
-from agent_loop import SYSTEM_PROMPT, TOOLS, app as agent, llm as agent_llm  # 导入即完成 load_dotenv + 编译图，仅一次
+import workspace
+from agent_loop import SYSTEM_PROMPT, TOOLS, TOOL_RUNTIME, app as agent, llm as agent_llm  # 导入即完成 load_dotenv + 编译图，仅一次
+from tool_runtime import PERMISSION_MODES
 
 MODEL_NAME = "deepseek:deepseek-flash"  # 与 agent_loop.py 的 init_chat_model 参数保持一致
 WEB_DIR = Path(__file__).resolve().parent / "web"
+
+# 会话级工作空间管理器：lifespan 里创建，进程内唯一
+WORKSPACE: workspace.WorkspaceManager | None = None
+
+
+def _workspace_prompt() -> str:
+    """系统提示里的 Workspace 段落：按当前 turn 的 session 现取。"""
+    manager = WORKSPACE
+    session_id = agent_logging.currentContext().session_id
+    if manager is None or not session_id:
+        return ""
+    return manager.prompt_block(str(session_id))
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     """进程启动挂 Sink，退出时把三层日志尽量完整落盘。"""
+    global WORKSPACE
     agent_logging.startup(model=MODEL_NAME)
+    WORKSPACE = workspace.WorkspaceManager(**workspace.defaultsFromEnv(WEB_DIR.parent))
+    TOOL_RUNTIME.workspace_manager = WORKSPACE
+    _install_workspace_prompt()
     # Token 统计：注册上下文来源与精确计数通道（本地估算零成本，精确计数按需触发）
     tm.configureTokenManagement(
         model_requested=MODEL_NAME.split(":", 1)[-1],  # "deepseek-flash"
@@ -43,8 +65,23 @@ async def lifespan(_: FastAPI):
         persist=session_store.save_messages,
         model=MODEL_NAME.split(":", 1)[-1],
     )
-    yield
-    agent_logging.shutdownFlush()
+    try:
+        yield
+    finally:
+        agent_logging.shutdownFlush()
+        TOOL_RUNTIME.workspace_manager = None
+        from agent_loop import setWorkspacePromptProvider
+
+        setWorkspacePromptProvider(None)
+        WORKSPACE = None
+
+
+def _install_workspace_prompt() -> None:
+    """把工作空间说明接到 agent_loop 的系统提示上（每次调用重新取值）。"""
+    from agent_loop import setWorkspacePromptProvider
+
+    setWorkspacePromptProvider(_workspace_prompt)
+
 
 
 api = FastAPI(title="ReAct Agent API", lifespan=lifespan)
@@ -73,6 +110,12 @@ def _ensure_restored(session_id: str) -> None:
         return
     _restored.add(session_id)
     agent_logging.recordSessionMetadata(session_id, {"model": MODEL_NAME})
+    # 工作空间也随会话一起恢复：cwd / 追加目录 / restricted / 信任状态
+    if WORKSPACE is not None:
+        try:
+            WORKSPACE.context_for(session_id)
+        except Exception as e:  # noqa: BLE001 - 工作空间损坏不能挡住对话
+            agent_logging.logError(e, source="workspace")
     try:
         msgs = session_store.load_messages(session_id)
     except Exception as e:
@@ -211,6 +254,8 @@ def reset(session_id: str):
         session_store.clear_session(session_id)  # 删 JSON 文件
         agent.checkpointer.delete_thread(session_id)  # 清内存 checkpoint
         _restored.discard(session_id)
+        if WORKSPACE is not None:
+            WORKSPACE.reset(session_id)  # 工作空间回到启动默认值，并落一条审计
     # Transcript 是 append-only 的长期事实记录，不随会话重置删除，只追加一条事件
     agent_logging.recordSessionEvent(session_id, "reset")
     # 成本账本是计费审计数据，与 Transcript 一样长期保留：这里不删 <home>/cost/<sid>.json
@@ -340,6 +385,152 @@ def list_sessions():
                 items.append(summary)
     items.sort(key=lambda item: item["updated_at"], reverse=True)
     return {"sessions": items}
+
+
+# ========== 工作空间 ==========
+class AddDirectoryRequest(BaseModel):
+    path: str = Field(min_length=1)
+    source: str | None = None  # user / session / cli
+
+
+class CwdRequest(BaseModel):
+    path: str = Field(min_length=1)
+
+
+class WorkspacePermissionsRequest(BaseModel):
+    restricted: bool | None = None
+    mode: str | None = None
+    blockWritesOutsideWorkingDirectories: bool | None = None
+    blockFileToolReadsOutsideWorkingDirectories: bool | None = None
+
+
+class TrustRequest(BaseModel):
+    status: str = Field(min_length=1)
+
+
+_WORKSPACE_HTTP = {
+    "not_authorized": 403,
+    "sensitive_path": 403,
+    "duplicate_directory": 409,
+    "directory_already_covered": 409,
+    "cannot_remove_cwd": 409,
+    "directory_not_found": 404,
+    "not_found": 404,
+    "not_a_directory": 400,
+    "invalid_path": 400,
+    "invalid_permission_mode": 400,
+    "invalid_trust_status": 400,
+}
+
+
+def _workspace_manager() -> workspace.WorkspaceManager:
+    if WORKSPACE is None:
+        raise HTTPException(status_code=503, detail={"error_code": "workspace_unavailable", "message": "Workspace 未初始化"})
+    return WORKSPACE
+
+
+def _raise_workspace_error(error: workspace.WorkspaceError):
+    raise HTTPException(
+        status_code=_WORKSPACE_HTTP.get(error.code, 400), detail=error.to_dict()
+    )
+
+
+def _workspace_payload(session_id: str) -> dict:
+    manager = _workspace_manager()
+    data = manager.describe(session_id)
+    data["sandbox"] = workspace.sandboxCapabilities().to_dict()
+    return data
+
+
+@api.get("/workspace/capabilities")
+def workspace_capabilities():
+    """平台能力说明：不虚构 OS Sandbox。"""
+    caps = workspace.sandboxCapabilities()
+    return {
+        "sandbox": caps.to_dict(),
+        "permission_modes": list(PERMISSION_MODES),
+        "trust_statuses": list(workspace.TRUST_STATUSES),
+        "sensitive_patterns": list(workspace.DEFAULT_SENSITIVE_PATTERNS),
+        "project_settings_path": workspace.PROJECT_SETTINGS_PATH,
+        "notes": [
+            "Workspace 边界与权限是应用层强制；当前平台没有可用的文件系统沙箱。",
+            "项目级配置只在 trust=trusted 时采纳，且只能收紧限制。",
+            "追加目录必须显式授权，不能通过它绕过敏感路径。",
+        ],
+    }
+
+
+@api.get("/workspace/{session_id}")
+def workspace_detail(session_id: str):
+    _ensure_restored(session_id)
+    return _workspace_payload(session_id)
+
+
+@api.post("/workspace/{session_id}/directories")
+def workspace_add_directory(session_id: str, req: AddDirectoryRequest):
+    _ensure_restored(session_id)
+    manager = _workspace_manager()
+    try:
+        manager.add_directory(session_id, req.path, source=(req.source or "user"))
+    except workspace.WorkspaceError as error:
+        _raise_workspace_error(error)
+    return _workspace_payload(session_id)
+
+
+@api.delete("/workspace/{session_id}/directories")
+def workspace_remove_directory(session_id: str, path: str = Query(min_length=1)):
+    _ensure_restored(session_id)
+    manager = _workspace_manager()
+    try:
+        manager.remove_directory(session_id, path)
+    except workspace.WorkspaceError as error:
+        _raise_workspace_error(error)
+    return _workspace_payload(session_id)
+
+
+@api.post("/workspace/{session_id}/cwd")
+def workspace_set_cwd(session_id: str, req: CwdRequest):
+    _ensure_restored(session_id)
+    manager = _workspace_manager()
+    try:
+        manager.set_cwd(session_id, req.path)
+    except workspace.WorkspaceError as error:
+        _raise_workspace_error(error)
+    return _workspace_payload(session_id)
+
+
+@api.post("/workspace/{session_id}/permissions")
+def workspace_permissions(session_id: str, req: WorkspacePermissionsRequest):
+    _ensure_restored(session_id)
+    manager = _workspace_manager()
+    try:
+        manager.update_permissions(
+            session_id,
+            restricted=req.restricted,
+            mode=req.mode,
+            block_writes_outside=req.blockWritesOutsideWorkingDirectories,
+            block_reads_outside=req.blockFileToolReadsOutsideWorkingDirectories,
+        )
+    except workspace.WorkspaceError as error:
+        _raise_workspace_error(error)
+    return _workspace_payload(session_id)
+
+
+@api.post("/workspace/{session_id}/trust")
+def workspace_trust(session_id: str, req: TrustRequest):
+    _ensure_restored(session_id)
+    manager = _workspace_manager()
+    try:
+        manager.set_trust(session_id, req.status)
+    except workspace.WorkspaceError as error:
+        _raise_workspace_error(error)
+    return _workspace_payload(session_id)
+
+
+@api.get("/workspace/{session_id}/audit")
+def workspace_audit(session_id: str, limit: int = Query(default=50, ge=1, le=500)):
+    _ensure_restored(session_id)
+    return {"session_id": session_id, "events": workspace.readWorkspaceAudit(session_id, limit)}
 
 
 # ========== 前端页面 ==========

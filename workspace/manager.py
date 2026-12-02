@@ -1,0 +1,627 @@
+"""Workspace Manager：会话级工作空间的唯一权威来源。
+
+规则：
+  - 一个会话一个 WorkspaceContext，互不共享；不存在全局可变的 cwd
+  - 切换 cwd 不改 original_cwd；删除追加目录不影响 cwd
+  - 追加目录必须显式授权、必须是真实存在的目录、不能重复/被已有根覆盖
+  - 每会话只水合一次（进程重启后从 `<sessions>/<sid>.workspace.json` 恢复）
+  - 每次变更都落盘 + 审计
+"""
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Sequence
+
+from . import audit, trust
+from .boundary import DEFAULT_SENSITIVE_PATTERNS, dynamicSensitivePatterns, matchesSensitive
+from .context import (
+    WorkspaceContext,
+    WorkspaceDirectoryEntry,
+    WorkspacePermissions,
+    directory_entry,
+)
+from .paths import canonical_path, expand_path, is_within
+
+PROJECT_SETTINGS_PATH = ".bug_repair_agent/settings.json"
+
+
+class WorkspaceError(Exception):
+    """工作空间操作被拒绝：code 供接口映射状态码，message 直接展示。"""
+
+    code = "workspace_error"
+
+    def __init__(self, message: str, *, code: str | None = None, detail: dict | None = None):
+        super().__init__(message)
+        self.message = str(message)
+        self.code = code or self.code
+        self.detail = dict(detail or {})
+
+    def to_dict(self) -> dict:
+        return {"error_code": self.code, "message": self.message, "detail": self.detail}
+
+
+@dataclass(frozen=True)
+class WorkspaceDefaults:
+    """启动配置：只作为新会话的初值，之后由会话自己的快照接管。"""
+
+    cwd: Path
+    original_cwd: Path
+    restricted: bool = False
+    permission_mode: str = "acceptEdits"
+    trust_status: str | None = None
+    additional: tuple[Path, ...] = ()
+    block_reads_outside: bool = False
+    block_writes_outside: bool = False
+
+
+def _permission_modes() -> tuple[str, ...]:
+    try:
+        from tool_runtime.types import PERMISSION_MODES
+
+        return tuple(PERMISSION_MODES)
+    except Exception:  # pragma: no cover - 理论上不会发生
+        return ("default", "acceptEdits", "plan", "dontAsk", "auto", "bypassPermissions")
+
+
+def readProjectSettings(cwd) -> dict | None:
+    """读项目级配置（是否采纳由调用方按 trust 决定）。"""
+    import json
+
+    path = Path(cwd) / PROJECT_SETTINGS_PATH
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+class WorkspaceManager:
+    def __init__(
+        self,
+        *,
+        cwd,
+        original_cwd=None,
+        permission_mode: str = "acceptEdits",
+        restricted: bool = False,
+        trust_status: str | None = None,
+        block_reads_outside: bool = False,
+        block_writes_outside: bool = False,
+        additional_directories: Sequence = (),
+        persist: Callable | None = None,
+        loader: Callable | None = None,
+        read_settings: Callable | None = None,
+    ) -> None:
+        base = expand_path(cwd)
+        original = expand_path(original_cwd) if original_cwd else base
+        if permission_mode not in _permission_modes():
+            raise ValueError(f"unknown permission mode: {permission_mode!r}")
+        if trust_status is not None and trust_status not in trust.TRUST_STATUSES:
+            raise ValueError(f"unknown trust status: {trust_status!r}")
+
+        additional: list[Path] = []
+        for item in additional_directories or ():
+            candidate = expand_path(item, base)
+            if candidate.is_dir():
+                additional.append(candidate)
+
+        self._defaults = WorkspaceDefaults(
+            cwd=base,
+            original_cwd=original,
+            restricted=bool(restricted),
+            permission_mode=permission_mode,
+            trust_status=trust_status,
+            additional=tuple(additional),
+            block_reads_outside=bool(block_reads_outside),
+            block_writes_outside=bool(block_writes_outside),
+        )
+        self._lock = threading.RLock()
+        self._contexts: dict[str, WorkspaceContext] = {}
+        self._hydrated: set[str] = set()
+        self._persist = persist
+        self._loader = loader
+        self._read_settings = read_settings or readProjectSettings
+
+    # ---------------------------------------------------------- 读取
+
+    def context_for(self, session_id, task_id: str | None = None) -> WorkspaceContext:
+        key = str(session_id)
+        with self._lock:
+            ctx = self._contexts.get(key)
+            if ctx is not None:
+                if task_id and ctx.task_id != task_id:
+                    return ctx.replace(task_id=task_id)
+                return ctx
+            if key not in self._hydrated:
+                self._hydrated.add(key)
+                ctx = self._restore(key)
+            if ctx is None:
+                ctx = self._build_default(key, task_id)
+            self._contexts[key] = ctx
+            return ctx
+
+    def ensure(self, session_id) -> WorkspaceContext:
+        return self.context_for(session_id)
+
+    def roots_for(self, session_id) -> tuple[Path, ...]:
+        return self.context_for(session_id).roots()
+
+    def contains(self, session_id, path) -> bool:
+        ctx = self.context_for(session_id)
+        return is_within(path, ctx.roots())
+
+    def all_contexts(self) -> dict[str, WorkspaceContext]:
+        with self._lock:
+            return dict(self._contexts)
+
+    # ---------------------------------------------------------- 变更
+
+    def set_cwd(self, session_id, path) -> WorkspaceContext:
+        ctx = self.context_for(session_id)
+        absolute, _canonical = self._require_directory(path, base=ctx.cwd, field="cwd")
+        if absolute == ctx.cwd:
+            return ctx
+        updated = ctx.replace(cwd=absolute)
+        audit.recordWorkspaceAudit(
+            session_id,
+            "cwd_changed",
+            requested_path=str(path),
+            absolute_path=str(absolute),
+            canonical_path=str(canonical_path(absolute)),
+            decision="allow",
+            reason="cwd_switched",
+        )
+        return self._commit(session_id, updated)
+
+    def add_directory(self, session_id, path, *, source: str = "user", authorized: bool = True):
+        ctx = self.context_for(session_id)
+        if not authorized:
+            audit.recordWorkspaceAudit(
+                session_id,
+                "directory_add_denied",
+                requested_path=str(path),
+                decision="deny",
+                reason="not_authorized",
+            )
+            raise WorkspaceError(
+                "Adding a working directory requires explicit user authorization.",
+                code="not_authorized",
+            )
+
+        absolute, canonical = self._require_directory(path, base=ctx.cwd, field="path")
+        roots = ctx.roots()
+        for root in roots:
+            if canonical == Path(canonical_path(root)):
+                raise WorkspaceError(
+                    f"Directory is already in the working directories: {absolute}",
+                    code="duplicate_directory",
+                )
+        if is_within(canonical, roots):
+            raise WorkspaceError(
+                f"Directory is already covered by an existing working directory: {absolute}",
+                code="directory_already_covered",
+            )
+        patterns = DEFAULT_SENSITIVE_PATTERNS + dynamicSensitivePatterns()
+        if matchesSensitive(absolute, patterns):
+            audit.recordWorkspaceAudit(
+                session_id,
+                "directory_add_denied",
+                requested_path=str(path),
+                canonical_path=str(canonical),
+                decision="deny",
+                reason="sensitive_path",
+            )
+            raise WorkspaceError(
+                f"Refusing to add a sensitive directory to the workspace: {absolute}",
+                code="sensitive_path",
+            )
+
+        entry = WorkspaceDirectoryEntry(
+            path=str(absolute),
+            canonical_path=str(canonical),
+            source=source,
+            added_at=time.time(),
+        )
+        updated = ctx.replace(additional=(*ctx.additional, entry))
+        audit.recordWorkspaceAudit(
+            session_id,
+            "directory_added",
+            requested_path=str(path),
+            absolute_path=str(absolute),
+            canonical_path=str(canonical),
+            decision="allow",
+            reason="user_authorized",
+            source=source,
+        )
+        return self._commit(session_id, updated)
+
+    def remove_directory(self, session_id, path) -> WorkspaceContext:
+        ctx = self.context_for(session_id)
+        absolute = expand_path(path, ctx.cwd)
+        canonical = str(canonical_path(absolute))
+
+        kept: list[WorkspaceDirectoryEntry] = []
+        removed: WorkspaceDirectoryEntry | None = None
+        for entry in ctx.additional:
+            if str(canonical_path(entry.canonical_path)) == str(canonical_path(canonical)):
+                removed = entry
+            else:
+                kept.append(entry)
+
+        if removed is None:
+            raise WorkspaceError(
+                f"Directory is not in the working directories: {absolute}",
+                code="directory_not_found",
+            )
+        if str(canonical_path(removed.canonical_path)) == str(canonical_path(ctx.cwd)):
+            raise WorkspaceError(
+                "Cannot remove the current working directory; switch cwd first.",
+                code="cannot_remove_cwd",
+            )
+
+        updated = ctx.replace(additional=tuple(kept))
+        audit.recordWorkspaceAudit(
+            session_id,
+            "directory_removed",
+            requested_path=str(path),
+            canonical_path=removed.canonical_path,
+            decision="allow",
+            reason="user_removed",
+            source=removed.source,
+        )
+        return self._commit(session_id, updated)
+
+    def update_permissions(
+        self,
+        session_id,
+        *,
+        restricted: bool | None = None,
+        mode: str | None = None,
+        block_writes_outside: bool | None = None,
+        block_reads_outside: bool | None = None,
+    ) -> WorkspaceContext:
+        ctx = self.context_for(session_id)
+        changes: dict = {}
+        if restricted is not None:
+            changes["restricted"] = bool(restricted)
+        if mode is not None:
+            if mode not in _permission_modes():
+                raise WorkspaceError(
+                    f"Unknown permission mode: {mode!r}. Expected one of {list(_permission_modes())}.",
+                    code="invalid_permission_mode",
+                )
+            changes["permissions"] = ctx.permissions.replace(mode=mode)
+        permissions = changes.pop("permissions", ctx.permissions)
+        if block_writes_outside is not None:
+            permissions = permissions.replace(
+                block_writes_outside_working_directories=bool(block_writes_outside)
+            )
+        if block_reads_outside is not None:
+            permissions = permissions.replace(
+                block_file_tool_reads_outside_working_directories=bool(block_reads_outside)
+            )
+        updated = ctx.replace(permissions=permissions, **changes)
+        audit.recordWorkspaceAudit(
+            session_id,
+            "permissions_updated",
+            decision="allow",
+            reason="user_settings",
+            restricted=updated.restricted,
+            detail={
+                "mode": updated.permissions.mode,
+                "blockWrites": updated.permissions.block_writes_outside_working_directories,
+                "blockReads": updated.permissions.block_file_tool_reads_outside_working_directories,
+            },
+        )
+        return self._commit(session_id, updated)
+
+    def set_trust(self, session_id, status: str) -> WorkspaceContext:
+        if status not in trust.TRUST_STATUSES:
+            raise WorkspaceError(
+                f"Unknown trust status: {status!r}. Expected one of {list(trust.TRUST_STATUSES)}.",
+                code="invalid_trust_status",
+            )
+        ctx = self.context_for(session_id)
+        trust.setTrust(ctx.cwd, status, source="user")
+        updated = ctx.replace(trust_status=status)
+        audit.recordWorkspaceAudit(
+            session_id,
+            "trust_changed",
+            decision="allow",
+            reason=f"trust_{status}",
+            canonical_path=str(canonical_path(ctx.cwd)),
+        )
+        return self._commit(session_id, updated)
+
+    def reset(self, session_id) -> WorkspaceContext:
+        """会话重置：清掉持久化与缓存，回到启动默认值。"""
+        key = str(session_id)
+        with self._lock:
+            self._contexts.pop(key, None)
+            self._hydrated.add(key)
+        try:
+            from . import store as workspace_store
+
+            workspace_store.clear(key)
+        except Exception:
+            pass
+        audit.recordWorkspaceAudit(key, "workspace_reset", decision="allow", reason="session_reset")
+        ctx = self._build_default(key, None)
+        with self._lock:
+            self._contexts[key] = ctx
+        return ctx
+
+    # ---------------------------------------------------------- 描述
+
+    def describe(self, session_id) -> dict:
+        ctx = self.context_for(session_id)
+        return {
+            "session_id": ctx.session_id,
+            "task_id": ctx.task_id,
+            "cwd": str(ctx.cwd),
+            "original_cwd": str(ctx.original_cwd),
+            "roots": ctx.root_strings(),
+            "additional_directories": ctx.directory_entries(),
+            "restricted": ctx.restricted,
+            "trust_status": ctx.trust_status,
+            "permissions": ctx.permissions.to_dict(),
+        }
+
+    def prompt_block(self, session_id) -> str:
+        """注入系统提示的 Workspace 段落：每次模型调用都重新生成，压缩后不会丢。"""
+        try:
+            ctx = self.context_for(session_id)
+        except Exception:
+            return ""
+        additional = [str(Path(entry.canonical_path)) for entry in ctx.additional]
+        lines = [
+            "## 工作空间",
+            f"当前工作目录：{ctx.cwd}",
+            f"启动目录（本次运行不可变）：{ctx.original_cwd}",
+            "额外工作目录：" + ("；".join(additional) if additional else "（无）"),
+            "工作目录（含额外目录）是文件工具默认允许的范围；范围外的路径需要用户用 /add-dir 显式添加。",
+        ]
+        if ctx.restricted:
+            lines.append("当前处于 restricted 模式：工作目录之外的读写都会被拒绝。")
+        if ctx.permissions.block_file_tool_reads_outside_working_directories:
+            lines.append("当前设置禁止读取工作目录之外的文件。")
+        if ctx.permissions.block_writes_outside_working_directories:
+            lines.append("当前设置禁止写入工作目录之外的文件。")
+        trust_note = {
+            "trusted": "项目可信，项目级配置已被采纳。",
+            "untrusted": "项目不可信，项目级配置与 Hooks 不会被采纳。",
+            "unknown": "项目信任状态未知，项目级配置与 Hooks 不会被采纳。",
+        }[ctx.trust_status]
+        lines.append(trust_note)
+        return "\n".join(lines)
+
+    def snapshot(self, session_id) -> dict:
+        return self.context_for(session_id).to_dict()
+
+    # ---------------------------------------------------------- 内部
+
+    def _commit(self, session_id, ctx: WorkspaceContext) -> WorkspaceContext:
+        with self._lock:
+            self._contexts[str(session_id)] = ctx
+        self._persist_safe(session_id, ctx)
+        return ctx
+
+    def _persist_safe(self, session_id, ctx: WorkspaceContext) -> None:
+        persist = self._persist
+        if persist is None:
+            try:
+                from . import store as workspace_store
+
+                persist = workspace_store.save
+            except Exception:
+                return
+        try:
+            persist(str(session_id), ctx.to_dict())
+        except Exception as exc:  # noqa: BLE001 - 落盘失败不阻断当前会话
+            audit.recordWorkspaceAudit(
+                session_id,
+                "workspace_persist_failed",
+                decision="allow",
+                reason="persist_failed",
+                detail=str(exc)[:200],
+            )
+
+    def _restore(self, session_id: str) -> WorkspaceContext | None:
+        loader = self._loader
+        if loader is None:
+            try:
+                from . import store as workspace_store
+
+                loader = workspace_store.load
+            except Exception:
+                return None
+        try:
+            data = loader(session_id)
+        except Exception as exc:  # noqa: BLE001
+            audit.recordWorkspaceAudit(
+                session_id,
+                "workspace_restore_failed",
+                decision="deny",
+                reason="load_error",
+                detail=str(exc)[:200],
+            )
+            return None
+        if not isinstance(data, dict):
+            return None
+        try:
+            ctx = WorkspaceContext.from_dict(data)
+        except Exception as exc:  # noqa: BLE001
+            audit.recordWorkspaceAudit(
+                session_id,
+                "workspace_restore_failed",
+                decision="deny",
+                reason="invalid_snapshot",
+                detail=str(exc)[:200],
+            )
+            return None
+
+        ctx = self._validate_restored(session_id, ctx)
+        self._persist_safe(session_id, ctx)
+        audit.recordWorkspaceAudit(
+            session_id,
+            "workspace_restored",
+            decision="allow",
+            reason="session_restore",
+            canonical_path=str(canonical_path(ctx.cwd)),
+            restricted=ctx.restricted,
+            detail={
+                "roots": len(ctx.roots()),
+                "dropped": len(data.get("additionalWorkingDirectories") or []) - len(ctx.additional),
+            },
+        )
+        return ctx
+
+    def _validate_restored(self, session_id: str, ctx: WorkspaceContext) -> WorkspaceContext:
+        """恢复时重新校验目录：删除过的目录要剔除，cwd 失效要回退。"""
+        defaults = self._defaults
+        cwd = ctx.cwd
+        if not cwd.is_dir():
+            audit.recordWorkspaceAudit(
+                session_id,
+                "workspace_cwd_missing",
+                requested_path=str(cwd),
+                decision="allow",
+                reason="cwd_missing_fallback",
+                canonical_path=str(canonical_path(defaults.cwd)),
+            )
+            cwd = defaults.cwd
+        original = ctx.original_cwd if ctx.original_cwd.is_dir() else defaults.original_cwd
+
+        kept: list[WorkspaceDirectoryEntry] = []
+        for entry in ctx.additional:
+            candidate = Path(entry.canonical_path or entry.path)
+            if candidate.is_dir():
+                kept.append(entry)
+            else:
+                audit.recordWorkspaceAudit(
+                    session_id,
+                    "workspace_directory_dropped",
+                    requested_path=entry.path,
+                    canonical_path=entry.canonical_path,
+                    decision="deny",
+                    reason="directory_missing",
+                )
+
+        status = defaults.trust_status or trust.effectiveTrust(cwd)
+        return ctx.replace(
+            session_id=session_id,
+            cwd=cwd,
+            original_cwd=original,
+            additional=tuple(kept),
+            trust_status=status,
+        )
+
+    def _build_default(self, session_id: str, task_id: str | None) -> WorkspaceContext:
+        defaults = self._defaults
+        cwd = defaults.cwd if defaults.cwd.is_dir() else Path.cwd()
+        status = defaults.trust_status or trust.effectiveTrust(cwd)
+        permissions = WorkspacePermissions(
+            mode=defaults.permission_mode,
+            block_writes_outside_working_directories=defaults.block_writes_outside,
+            block_file_tool_reads_outside_working_directories=defaults.block_reads_outside,
+        )
+        restricted = defaults.restricted
+
+        entries: list[WorkspaceDirectoryEntry] = []
+        for path in defaults.additional:
+            try:
+                entries.append(directory_entry(path, source="cli"))
+            except Exception:
+                continue
+
+        ctx = WorkspaceContext(
+            session_id=session_id,
+            cwd=cwd,
+            original_cwd=defaults.original_cwd,
+            additional=tuple(entries),
+            restricted=restricted,
+            trust_status=status,
+            permissions=permissions,
+            task_id=task_id,
+        )
+
+        ctx = self._apply_project_settings(session_id, ctx)
+        audit.recordWorkspaceAudit(
+            session_id,
+            "workspace_initialized",
+            decision="allow",
+            reason="session_start",
+            canonical_path=str(canonical_path(cwd)),
+            restricted=ctx.restricted,
+            detail={"trust": ctx.trust_status, "roots": len(ctx.roots())},
+        )
+        self._persist_safe(session_id, ctx)
+        return ctx
+
+    def _apply_project_settings(self, session_id: str, ctx: WorkspaceContext) -> WorkspaceContext:
+        """项目级配置只在项目被明确信任时采纳，且只能收紧、不能放宽。"""
+        try:
+            settings = self._read_settings(ctx.cwd)
+        except Exception:
+            settings = None
+        if not settings:
+            return ctx
+        if not trust.allowsProjectConfig(ctx.trust_status):
+            audit.recordWorkspaceAudit(
+                session_id,
+                "project_settings_ignored",
+                decision="deny",
+                reason="untrusted_project",
+                canonical_path=str(ctx.cwd),
+                detail={"trust": ctx.trust_status},
+            )
+            return ctx
+
+        permissions = settings.get("permissions") or {}
+        updates: dict = {}
+        if permissions.get("blockWritesOutsideWorkingDirectories"):
+            updates["block_writes_outside_working_directories"] = True
+        if permissions.get("blockFileToolReadsOutsideWorkingDirectories"):
+            updates["block_file_tool_reads_outside_working_directories"] = True
+        restricted = bool(settings.get("restricted"))
+        ignored = [key for key in ("mode", "additionalDirectories", "hooks") if key in settings]
+
+        updated = ctx
+        if updates:
+            updated = updated.replace(permissions=updated.permissions.replace(**updates))
+        if restricted:
+            updated = updated.replace(restricted=True)
+        if ignored:
+            audit.recordWorkspaceAudit(
+                session_id,
+                "project_settings_partially_ignored",
+                decision="deny",
+                reason="requires_explicit_user_action",
+                canonical_path=str(ctx.cwd),
+                detail={"ignored": ignored},
+            )
+        audit.recordWorkspaceAudit(
+            session_id,
+            "project_settings_applied",
+            decision="allow",
+            reason="trusted_project",
+            canonical_path=str(ctx.cwd),
+            restricted=updated.restricted,
+            detail={"tightened": sorted(updates)},
+        )
+        return updated
+
+    @staticmethod
+    def _require_directory(path, *, base, field: str = "path") -> tuple[Path, Path]:
+        if path is None or not str(path).strip():
+            raise WorkspaceError(f"{field} is required.", code="invalid_path")
+        absolute = expand_path(path, base)
+        if not absolute.exists():
+            raise WorkspaceError(f"Directory does not exist: {absolute}", code="not_found")
+        if not absolute.is_dir():
+            raise WorkspaceError(f"Not a directory: {absolute}", code="not_a_directory")
+        return absolute, canonical_path(absolute)
