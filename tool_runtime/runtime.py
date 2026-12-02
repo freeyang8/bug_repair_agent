@@ -29,6 +29,7 @@ class ToolRuntime:
     dispatcher: ToolDispatcher
     base_context: ToolContext
     workspace_manager: object | None = None
+    shell: object | None = None
     _tools: list | None = field(default=None, repr=False)
 
     # ---------------------------------------------------------- 视图
@@ -132,7 +133,10 @@ def build_default_runtime(
     registry: ToolRegistry | None = None,
     register_builtins: bool = True,
     workspace_manager=None,
+    shell_runtime=None,
 ) -> ToolRuntime:
+    from shell_runtime import getShellRuntime
+
     permissions = PermissionManager(
         rules=rules,
         mode=permission_mode,
@@ -140,8 +144,10 @@ def build_default_runtime(
         content_policies=content_policies,
     )
     registry = registry or ToolRegistry()
+    shell = shell_runtime if shell_runtime is not None else getShellRuntime()
+    shell_enabled = bool(getattr(getattr(shell, "config", None), "enabled", True))
     if register_builtins:
-        for definition in build_builtin_definitions(permissions):
+        for definition in build_builtin_definitions(permissions, shell if shell_enabled else None):
             if definition.name not in registry:
                 registry.register(definition)
 
@@ -171,4 +177,5 @@ def build_default_runtime(
         dispatcher=dispatcher,
         base_context=context,
         workspace_manager=workspace_manager,
+        shell=shell,
     )

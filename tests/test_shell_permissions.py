@@ -1,0 +1,99 @@
+"""命令权限判定：顺序、敏感路径、模式、前缀规则、审计。"""
+import pytest
+
+import workspace
+from tool_runtime import PermissionManager, PermissionRule, ToolContext
+
+
+def ctx(tmp_path, **kwargs):
+    return ToolContext(cwd=tmp_path, **kwargs)
+
+
+def check(manager, command, context, name="Bash"):
+    return manager.check_command(name, (), command, context)
+
+
+def test_read_only_command_is_allowed(tmp_path):
+    result = check(PermissionManager(), "ls -la", ctx(tmp_path))
+    assert result.allowed
+    assert result.reason == "read_only"
+
+
+def test_unknown_command_needs_approval(tmp_path):
+    result = check(PermissionManager(), "pytest -q", ctx(tmp_path))
+    assert result.needs_approval
+    assert result.reason == "default_command"
+
+
+def test_deny_rule_beats_bypass(tmp_path):
+    manager = PermissionManager(rules=[PermissionRule("deny", "Bash", "rm *")])
+    result = check(manager, "rm -rf build", ctx(tmp_path, permission_mode="bypassPermissions"))
+    assert result.denied
+    assert result.reason == "deny_rule"
+
+
+def test_sensitive_path_denied_even_when_read_only(tmp_path):
+    (tmp_path / ".env").write_text("KEY=1", encoding="utf-8")
+    result = check(PermissionManager(), "cat .env", ctx(tmp_path))
+    assert result.denied
+    assert result.reason == "sensitive_path"
+
+
+def test_sensitive_path_denied_under_bypass(tmp_path):
+    secret = tmp_path / ".ssh" / "id_rsa"
+    secret.parent.mkdir()
+    secret.write_text("key", encoding="utf-8")
+    manager = PermissionManager(mode="bypassPermissions")
+    result = check(manager, "cat .ssh/id_rsa", ctx(tmp_path, permission_mode="bypassPermissions"))
+    assert result.denied
+    assert result.reason == "sensitive_path"
+
+
+def test_plan_mode_blocks_side_effects_but_allows_reads(tmp_path):
+    context = ctx(tmp_path, permission_mode="plan")
+    manager = PermissionManager()
+    assert check(manager, "pytest -q", context).denied
+    assert check(manager, "ls", context).allowed
+
+
+def test_dont_ask_turns_approval_into_denial(tmp_path):
+    result = check(PermissionManager(), "pytest -q", ctx(tmp_path, permission_mode="dontAsk"))
+    assert result.denied
+    assert result.reason == "dont_ask"
+
+
+def test_allow_rule_matches_only_command_prefix(tmp_path):
+    manager = PermissionManager(rules=[PermissionRule("allow", "Bash", "pytest -q*")])
+    context = ctx(tmp_path)
+    assert check(manager, "pytest -q tests/test_x.py", context).allowed
+    # 管道后半段只读 → 仍允许
+    assert check(manager, "pytest -q | tail -n 5", context).allowed
+    # 后半段会写 → 必须重新询问
+    assert check(manager, "pytest -q && rm -rf build", context).needs_approval
+
+
+def test_cd_outside_roots_requires_approval(tmp_path):
+    result = check(PermissionManager(), "cd /tmp && ls", ctx(tmp_path))
+    assert result.needs_approval
+    assert result.reason == "cd_outside_roots"
+
+
+def test_argument_outside_roots_with_restricted_is_denied(tmp_path):
+    outside = tmp_path.parent / "outside-shell-cmd.txt"
+    outside.write_text("x", encoding="utf-8")
+    result = check(
+        PermissionManager(), f"cat {outside.as_posix()}", ctx(tmp_path, restricted=True)
+    )
+    assert result.denied
+    assert result.reason == "outside_working_directory"
+
+
+def test_audit_records_command_decision_without_command_text(tmp_path):
+    (tmp_path / ".env").write_text("KEY=1", encoding="utf-8")
+    context = ctx(tmp_path, session_id="cmd-audit")
+    check(PermissionManager(), "cat .env", context)
+
+    text = workspace.auditPath("cmd-audit").read_text(encoding="utf-8")
+    assert "command_access_decided" in text
+    assert "cat .env" not in text  # 只记决定与原因，不记命令原文
+    assert "sensitive_path" in text

@@ -1,0 +1,386 @@
+"""Bash / TaskOutput / TaskStop：把 ShellRuntime 暴露成模型可用的三个工具。
+
+设计要点：
+  - Bash 走 `permissions.check_command`（规则匹配命令串，路径参数仍过敏感/边界）
+  - 前台命令结束后按哨兵回写 cwd，且只接受落在工作根内的新目录
+  - 后台任务不消耗 LangGraph 步数，结果通过 TaskOutput 翻页读取
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+from shell_runtime import classify
+from shell_runtime.manager import ShellRuntime
+from ..errors import ToolError
+from ..paths import is_within
+from ..permissions import PermissionManager
+from ..types import (
+    PermissionResult,
+    ToolContext,
+    ToolDefinition,
+    ToolResult,
+    ToolUse,
+    ValidationResult,
+)
+from .common import BaseToolInstance
+
+BASH_TOOL_ID = "0f2b9d61-7c33-5b0a-9d1e-4c8a7e2f6b11"
+TASK_OUTPUT_TOOL_ID = "a4d1e7c2-3f58-5a91-b6d4-8e7f0c2a9d33"
+TASK_STOP_TOOL_ID = "d9c3b8a5-1e46-5f72-8c09-7b5d2e4a1f66"
+
+MAX_COMMAND_CHARS = 20_000
+MAX_DESCRIPTION_CHARS = 200
+
+BASH_DESCRIPTION = (
+    "Run a shell command in the session working directory and return exit code, stdout and stderr. "
+    "Long-running commands can be moved to the background and read later with TaskOutput. "
+    "只在会话工作目录内执行；命令不会继承 API 密钥等敏感环境变量。"
+)
+
+BASH_INPUT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "command": {"type": "string", "description": "Shell command to execute (bash syntax)."},
+        "timeout": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Timeout in milliseconds. On timeout the command keeps running in background.",
+        },
+        "run_in_background": {
+            "type": "boolean",
+            "description": "Start the command in background and return a task_id immediately.",
+        },
+        "description": {
+            "type": "string",
+            "description": "Short human-readable description shown in the task list.",
+        },
+    },
+    "required": ["command"],
+    "additionalProperties": False,
+}
+
+BASH_OUTPUT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "exit_code": {"type": ["integer", "null"]},
+        "task_id": {"type": "string"},
+        "backgrounded": {"type": "boolean"},
+        "duration_ms": {"type": "integer"},
+        "output_path": {"type": ["string", "null"]},
+        "cwd_change": {"type": "string"},
+        "text": {"type": "string"},
+    },
+    "required": ["task_id", "backgrounded"],
+}
+
+TASK_OUTPUT_DESCRIPTION = (
+    "Read the output of a background shell task page by page (1-based line offset). "
+    "读取后台任务的输出；offset 是行号，limit 默认 200。"
+)
+
+TASK_OUTPUT_INPUT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "task_id": {"type": "string", "description": "Task id returned by Bash."},
+        "offset": {"type": "integer", "minimum": 1, "description": "1-based line number to start from."},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "Max lines."},
+    },
+    "required": ["task_id"],
+    "additionalProperties": False,
+}
+
+TASK_STOP_DESCRIPTION = (
+    "Stop a running background shell task (alias: KillShell / KillBash). "
+    "停止后台任务；只能停本会话的任务。"
+)
+
+TASK_STOP_INPUT_SCHEMA = {
+    "type": "object",
+    "properties": {"task_id": {"type": "string", "description": "Task id to stop."}},
+    "required": ["task_id"],
+    "additionalProperties": False,
+}
+
+
+def _taskError(outcome: dict) -> ToolResult | None:
+    code = outcome.get("error_code")
+    if not code:
+        return None
+    messages = {
+        "task_not_found": f"No such task: {outcome.get('task_id')}",
+        "task_not_owner": "Task belongs to another session.",
+    }
+    return ToolResult.error(code, messages.get(code, str(code)))
+
+
+# ---------------------------------------------------------------- Bash
+
+
+class BashInstance(BaseToolInstance):
+    def __init__(self, definition, context, permissions: PermissionManager, shell: ShellRuntime | None) -> None:
+        super().__init__(definition, context, permissions)
+        self.shell = shell
+
+    def validate_input(self, payload: dict, context: ToolContext) -> ValidationResult:
+        command = str(payload.get("command") or "")
+        if not command.strip():
+            return ValidationResult.failure("validation_error", "command must not be empty")
+        if len(command) > MAX_COMMAND_CHARS:
+            return ValidationResult.failure(
+                "validation_error", f"command is longer than {MAX_COMMAND_CHARS} characters"
+            )
+        description = payload.get("description")
+        if description is not None and len(str(description)) > MAX_DESCRIPTION_CHARS:
+            return ValidationResult.failure(
+                "validation_error", f"description is longer than {MAX_DESCRIPTION_CHARS} characters"
+            )
+        timeout = payload.get("timeout")
+        if timeout is not None and (not isinstance(timeout, int) or timeout < 1):
+            return ValidationResult.failure("validation_error", "timeout must be a positive integer (ms)")
+        return ValidationResult.success()
+
+    def check_permissions(
+        self, payload: dict, context: ToolContext, tool_use: ToolUse
+    ) -> PermissionResult:
+        return self.permissions.check_command(
+            self.definition.name, self.definition.aliases, str(payload.get("command") or ""), context
+        )
+
+    def call(self, payload: dict, context: ToolContext, parent_message=None) -> ToolResult:
+        if self.shell is None:
+            return ToolResult.error("shell_unavailable", "Shell runtime is not configured.")
+        command = str(payload.get("command") or "")
+        timeout = payload.get("timeout")
+        if timeout is not None:
+            timeout = int(timeout)
+        clamped = self.shell.config.clamp_timeout(timeout)
+        try:
+            outcome = self.shell.run(
+                command,
+                context.cwd,
+                str(context.session_id or "adhoc"),
+                timeout_ms=timeout,
+                run_in_background=bool(payload.get("run_in_background")),
+            )
+        except FileNotFoundError as exc:
+            return ToolResult.error("shell_unavailable", str(exc))
+        except RuntimeError as exc:
+            return ToolResult.error("shell_disabled", str(exc))
+        except ToolError as exc:
+            return ToolResult.error(exc.code, exc.message)
+        except Exception as exc:  # noqa: BLE001 - 启动失败要给模型可读原因
+            return ToolResult.error("execution_error", f"{type(exc).__name__}: {exc}")
+
+        cwd_change = self._apply_cwd(context, outcome)
+        data = {
+            "task_id": outcome.task_id,
+            "backgrounded": outcome.backgrounded,
+            "exit_code": outcome.exit_code,
+            "duration_ms": outcome.duration_ms,
+            "output_path": outcome.output_path,
+            "new_cwd": outcome.new_cwd,
+            "cwd_change": cwd_change,
+            "truncated": outcome.truncated,
+            "clamped_timeout": bool(timeout is not None and outcome.timed_out_after_ms is not None),
+            "text": outcome.text,
+        }
+        return ToolResult.ok(data)
+
+    def _apply_cwd(self, context: ToolContext, outcome) -> str:
+        workspace = getattr(context, "workspace", None)
+        if workspace is None:
+            return "skipped_no_workspace"
+        if outcome.backgrounded or not outcome.new_cwd:
+            return "skipped"
+        try:
+            target = Path(outcome.new_cwd)
+            if not is_within(target, workspace.roots()):
+                return "rejected_outside_roots"
+            if str(target) == str(workspace.cwd):
+                return "unchanged"
+            workspace.set_cwd(str(context.session_id), target)
+            return "applied"
+        except Exception:
+            return "failed"
+
+    def success_text(self, result: ToolResult, payload: dict) -> str:
+        data = result.data or {}
+        text = str(data.get("text") or "")
+        change = data.get("cwd_change")
+        if change == "applied":
+            text += f"\n[cwd changed to {data.get('new_cwd')}]"
+        elif change == "rejected_outside_roots":
+            text += "\n[cwd change ignored: target is outside the working directories]"
+        return text
+
+
+# ---------------------------------------------------------------- TaskOutput
+
+
+class TaskOutputInstance(BaseToolInstance):
+    def __init__(self, definition, context, permissions: PermissionManager, shell: ShellRuntime | None) -> None:
+        super().__init__(definition, context, permissions)
+        self.shell = shell
+
+    def validate_input(self, payload: dict, context: ToolContext) -> ValidationResult:
+        if not str(payload.get("task_id") or "").strip():
+            return ValidationResult.failure("validation_error", "task_id must not be empty")
+        return ValidationResult.success()
+
+    def check_permissions(
+        self, payload: dict, context: ToolContext, tool_use: ToolUse
+    ) -> PermissionResult:
+        return PermissionResult.allow(reason="read_only_task_output")
+
+    def call(self, payload: dict, context: ToolContext, parent_message=None) -> ToolResult:
+        if self.shell is None:
+            return ToolResult.error("shell_unavailable", "Shell runtime is not configured.")
+        outcome = self.shell.output(
+            str(payload.get("task_id")),
+            offset=int(payload.get("offset") or 1),
+            limit=int(payload.get("limit") or 200),
+            session_id=str(context.session_id) if context.session_id else None,
+        )
+        error = _taskError(outcome)
+        if error is not None:
+            return error
+        return ToolResult.ok(outcome)
+
+    def success_text(self, result: ToolResult, payload: dict) -> str:
+        data = result.data or {}
+        head = (
+            f"Task {data.get('task_id')} [{data.get('status')}] "
+            f"lines {data.get('offset')}-{data.get('offset', 1) + max(0, data.get('limit', 0) - 1)} "
+            f"of {data.get('total_lines')}"
+        )
+        if data.get("next_offset"):
+            head += f" · next_offset={data['next_offset']}"
+        return f"{head}\n{data.get('text') or '(empty)'}"
+
+
+# ---------------------------------------------------------------- TaskStop
+
+
+class TaskStopInstance(BaseToolInstance):
+    def __init__(self, definition, context, permissions: PermissionManager, shell: ShellRuntime | None) -> None:
+        super().__init__(definition, context, permissions)
+        self.shell = shell
+
+    def validate_input(self, payload: dict, context: ToolContext) -> ValidationResult:
+        if not str(payload.get("task_id") or "").strip():
+            return ValidationResult.failure("validation_error", "task_id must not be empty")
+        return ValidationResult.success()
+
+    def check_permissions(
+        self, payload: dict, context: ToolContext, tool_use: ToolUse
+    ) -> PermissionResult:
+        return PermissionResult.allow(reason="task_control")
+
+    def call(self, payload: dict, context: ToolContext, parent_message=None) -> ToolResult:
+        if self.shell is None:
+            return ToolResult.error("shell_unavailable", "Shell runtime is not configured.")
+        outcome = self.shell.stop(
+            str(payload.get("task_id")),
+            session_id=str(context.session_id) if context.session_id else None,
+        )
+        error = _taskError(outcome)
+        if error is not None:
+            return error
+        return ToolResult.ok(outcome)
+
+    def success_text(self, result: ToolResult, payload: dict) -> str:
+        data = result.data or {}
+        if data.get("already_finished"):
+            return f"Task {data.get('task_id')} already finished (status={data.get('status')})."
+        method = data.get("treeKill", "unknown")
+        return (
+            f"Stopped task {data.get('task_id')} (status={data.get('status')}, "
+            f"graceful={data.get('graceful')}, treeKill={method})."
+        )
+
+
+# ---------------------------------------------------------------- 定义
+
+
+def build_shell_definitions(
+    permissions: PermissionManager, shell: ShellRuntime | None
+) -> list[ToolDefinition]:
+    max_chars = shell.config.output_max_chars if shell is not None else 30_000
+
+    bash = ToolDefinition(
+        registry_tool_id=BASH_TOOL_ID,
+        name="Bash",
+        aliases=("Shell",),
+        source="builtin",
+        namespace="builtin",
+        rule_content_field="command",
+        search_hint="run shell commands, tests, git, build tools",
+        description=lambda: BASH_DESCRIPTION,
+        prompt=lambda: (
+            "Bash runs commands in the session working directory. Read-only commands run directly; "
+            "anything that writes, installs or reaches the network requires approval. "
+            "Use run_in_background for dev servers and use TaskOutput to read their output."
+        ),
+        input_schema=lambda: BASH_INPUT_SCHEMA,
+        output_schema=lambda: BASH_OUTPUT_SCHEMA,
+        is_enabled=lambda context: True,
+        is_read_only=lambda payload=None: bool(
+            classify(str((payload or {}).get("command") or "")).read_only
+        ),
+        is_concurrency_safe=lambda payload=None: bool(
+            classify(str((payload or {}).get("command") or "")).read_only
+        ),
+        max_result_size_chars=max_chars,
+        backgrounding="self",
+        remote_execution=False,
+        deciding_input_fields=("command", "timeout"),
+        priority=40,
+        create=lambda context: BashInstance(bash, context, permissions, shell),
+    )
+
+    task_output = ToolDefinition(
+        registry_tool_id=TASK_OUTPUT_TOOL_ID,
+        name="TaskOutput",
+        aliases=(),
+        source="builtin",
+        namespace="builtin",
+        rule_content_field="task_id",
+        search_hint="read background task output, page through logs",
+        description=lambda: TASK_OUTPUT_DESCRIPTION,
+        prompt=lambda: "Use TaskOutput to page through a background task's output by line offset.",
+        input_schema=lambda: TASK_OUTPUT_INPUT_SCHEMA,
+        output_schema=None,
+        is_enabled=lambda context: True,
+        is_read_only=lambda payload=None: True,
+        is_concurrency_safe=lambda payload=None: True,
+        max_result_size_chars=float("inf"),
+        backgrounding="never",
+        remote_execution=False,
+        deciding_input_fields=("task_id",),
+        priority=50,
+        create=lambda context: TaskOutputInstance(task_output, context, permissions, shell),
+    )
+
+    task_stop = ToolDefinition(
+        registry_tool_id=TASK_STOP_TOOL_ID,
+        name="TaskStop",
+        aliases=("KillShell", "KillBash"),
+        source="builtin",
+        namespace="builtin",
+        rule_content_field="task_id",
+        search_hint="stop background task, kill shell",
+        description=lambda: TASK_STOP_DESCRIPTION,
+        prompt=lambda: "Use TaskStop to terminate a background task started by Bash.",
+        input_schema=lambda: TASK_STOP_INPUT_SCHEMA,
+        output_schema=None,
+        is_enabled=lambda context: True,
+        is_read_only=lambda payload=None: False,
+        is_concurrency_safe=lambda payload=None: False,
+        max_result_size_chars=10_000,
+        backgrounding="never",
+        remote_execution=False,
+        deciding_input_fields=("task_id",),
+        priority=50,
+        create=lambda context: TaskStopInstance(task_stop, context, permissions, shell),
+    )
+    return [bash, task_output, task_stop]

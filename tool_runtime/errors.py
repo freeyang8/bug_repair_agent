@@ -19,6 +19,11 @@ ERROR_CODES = (
     "string_not_found",
     "ambiguous_match",
     "media_too_large",
+    "shell_unavailable",
+    "shell_disabled",
+    "task_not_found",
+    "task_not_running",
+    "task_not_owner",
 )
 
 ERROR_MESSAGES = {

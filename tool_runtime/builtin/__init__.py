@@ -1,13 +1,24 @@
-"""三个内置文件工具的注册定义。"""
+"""内置工具注册定义。"""
 from __future__ import annotations
+
+from shell_runtime.manager import ShellRuntime
 
 from ..permissions import PermissionManager
 from ..types import ToolDefinition
 from .edit import EDIT_TOOL_ID, build_definition as _build_edit
 from .read import READ_TOOL_ID, build_definition as _build_read
+from .shell import (
+    BASH_TOOL_ID,
+    TASK_OUTPUT_TOOL_ID,
+    TASK_STOP_TOOL_ID,
+    build_shell_definitions,
+)
 from .write import WRITE_TOOL_ID, build_definition as _build_write
 
 __all__ = [
+    "BASH_TOOL_ID",
+    "TASK_OUTPUT_TOOL_ID",
+    "TASK_STOP_TOOL_ID",
     "READ_TOOL_ID",
     "WRITE_TOOL_ID",
     "EDIT_TOOL_ID",
@@ -15,6 +26,7 @@ __all__ = [
     "build_read_definition",
     "build_write_definition",
     "build_edit_definition",
+    "build_shell_definitions",
 ]
 
 
@@ -30,9 +42,14 @@ def build_edit_definition(permissions: PermissionManager) -> ToolDefinition:
     return _build_edit(permissions)
 
 
-def build_builtin_definitions(permissions: PermissionManager) -> list[ToolDefinition]:
-    return [
+def build_builtin_definitions(
+    permissions: PermissionManager, shell: ShellRuntime | None = None
+) -> list[ToolDefinition]:
+    definitions = [
         build_read_definition(permissions),
         build_write_definition(permissions),
         build_edit_definition(permissions),
     ]
+    if shell is not None:
+        definitions.extend(build_shell_definitions(permissions, shell))
+    return definitions

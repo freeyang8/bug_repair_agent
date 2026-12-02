@@ -6,12 +6,16 @@ Read / Write / Edit 只负责各自的文件操作，服从同一套路径与权
 """
 from .agent_bridge import DispatcherTool, args_model_from_schema, build_runtime_tools
 from .builtin import (
+    BASH_TOOL_ID,
     EDIT_TOOL_ID,
     READ_TOOL_ID,
+    TASK_OUTPUT_TOOL_ID,
+    TASK_STOP_TOOL_ID,
     WRITE_TOOL_ID,
     build_builtin_definitions,
     build_edit_definition,
     build_read_definition,
+    build_shell_definitions,
     build_write_definition,
 )
 from .discovery import ToolDiscovery
@@ -165,6 +169,9 @@ __all__ = [
     "build_runtime_tools",
     "args_model_from_schema",
     # 内置工具
+    "BASH_TOOL_ID",
+    "TASK_OUTPUT_TOOL_ID",
+    "TASK_STOP_TOOL_ID",
     "READ_TOOL_ID",
     "WRITE_TOOL_ID",
     "EDIT_TOOL_ID",
@@ -172,6 +179,7 @@ __all__ = [
     "build_read_definition",
     "build_write_definition",
     "build_edit_definition",
+    "build_shell_definitions",
     # 测试辅助
     "resetForTests",
 ]
@@ -186,3 +194,9 @@ def resetForTests() -> None:
     file_history.clear()
     staging_area.clear()
     default_hooks.clear()
+    try:
+        import shell_runtime
+
+        shell_runtime.resetForTests()
+    except Exception:
+        pass
