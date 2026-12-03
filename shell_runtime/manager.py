@@ -369,7 +369,7 @@ class ShellRuntime:
         prefix = shell_process.sentinelPrefix(task.nonce)
         cwd, _ = task.stdout.extractSentinel(prefix)
         task.new_cwd = cwd
-        task.status = "killed" if task.stop_requested else ("completed" if task.exit_code == 0 else "failed")
+        final_status = "killed" if task.stop_requested else ("completed" if task.exit_code == 0 else "failed")
 
         if task.sandbox_applied:
             stderr_text = task.stderr.head_text + "\n" + task.stderr.tail_text
@@ -379,9 +379,9 @@ class ShellRuntime:
                 if proxy_hit:
                     task.violations = [proxy_hit]
             # srt 自己起不来时 bash 根本没跑，哨兵必然缺席
-            if cwd is None and task.status != "killed":
+            if cwd is None and final_status != "killed":
                 task.sandbox_start_failed = True
-                task.status = "failed"
+                final_status = "failed"
         self._cleanupSandbox(task)
 
         task.output_path = self._persist(task)
@@ -392,11 +392,14 @@ class ShellRuntime:
                     {
                         "task_id": task.task_id,
                         "command": task.command[:120],
-                        "status": task.status,
+                        "status": final_status,
                         "exit_code": task.exit_code,
                         "duration_ms": task.duration_ms,
                     }
                 )
+
+        # 最后才置位：读方看到 "已结束" 时，通知一定已经入队
+        task.status = final_status
 
     def _render(self, task: ShellTask) -> str:
         note = None
