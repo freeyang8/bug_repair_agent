@@ -322,17 +322,22 @@ class WorkspaceManager:
                 block_file_tool_reads_outside_working_directories=bool(block_reads_outside)
             )
         updated = ctx.replace(permissions=permissions, **changes)
+        import json
+
         audit.recordWorkspaceAudit(
             session_id,
             "permissions_updated",
             decision="allow",
             reason="user_settings",
             restricted=updated.restricted,
-            detail={
-                "mode": updated.permissions.mode,
-                "blockWrites": updated.permissions.block_writes_outside_working_directories,
-                "blockReads": updated.permissions.block_file_tool_reads_outside_working_directories,
-            },
+            detail=json.dumps(
+                {
+                    "mode": updated.permissions.mode,
+                    "blockWrites": updated.permissions.block_writes_outside_working_directories,
+                    "blockReads": updated.permissions.block_file_tool_reads_outside_working_directories,
+                },
+                ensure_ascii=False,
+            ),
         )
         return self._commit(session_id, updated)
 
