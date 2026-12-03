@@ -317,6 +317,9 @@ def history(session_id: str):
 
 @api.delete("/session/{session_id}")
 def reset(session_id: str):
+    # 先取消挂起的审批：/chat 可能正持有会话锁等裁决，先放行它才能拿到锁
+    if APPROVALS is not None:
+        APPROVALS.clear_session(session_id)
     with _locks[session_id]:
         session_store.clear_session(session_id)  # 删 JSON 文件
         agent.checkpointer.delete_thread(session_id)  # 清内存 checkpoint
@@ -325,8 +328,6 @@ def reset(session_id: str):
             WORKSPACE.reset(session_id)  # 工作空间回到启动默认值，并落一条审计
         if RULE_STORE is not None:
             RULE_STORE.clearSession(session_id)  # session 层规则随会话一起清掉
-        if APPROVALS is not None:
-            APPROVALS.clear_session(session_id)  # 挂起的审批随会话一起取消
         classifier = getAutoClassifier()
         if hasattr(classifier, "clearSession"):
             classifier.clearSession(session_id)

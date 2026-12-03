@@ -55,7 +55,7 @@ class HookManager:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
-        self._pre: list[Callable] = []
+        self._pre: list[tuple[Callable, int | None, str]] = []
         self._post: list[Callable] = []
         self._post_failure: list[Callable] = []
         self._post_batch: list[Callable] = []
@@ -64,8 +64,16 @@ class HookManager:
 
     # ---------------------------------------------------------- 注册
 
-    def register_pre_tool_use(self, fn: Callable) -> None:
-        self._add(self._pre, fn)
+    def register_pre_tool_use(
+        self, fn: Callable, *, timeout_ms: int | None = None, on_error: str = "log"
+    ) -> None:
+        """`on_error="block"` 时钩子异常/超时直接拒绝该次调用（默认仍记录后继续）。"""
+        if not callable(fn):
+            raise TypeError("hook must be callable")
+        if on_error not in ("block", "log"):
+            raise ValueError(f"unknown on_error policy: {on_error!r}")
+        with self._lock:
+            self._pre.append((fn, None if timeout_ms is None else max(1, int(timeout_ms)), on_error))
 
     def register_post_tool_use(self, fn: Callable) -> None:
         self._add(self._post, fn)
@@ -137,12 +145,26 @@ class HookManager:
         outcome = PreToolUseOutcome()
         with self._lock:
             hooks = list(self._pre)
-        for hook in hooks:
-            try:
-                raw = hook(dict(payload))
-            except Exception as exc:  # noqa: BLE001 - 钩子异常不吞掉工具调用
-                outcome.errors.append(str(exc))
-                continue
+        for hook, timeout_ms, on_error in hooks:
+            if timeout_ms is None:
+                try:
+                    raw = hook(dict(payload))
+                except Exception as exc:  # noqa: BLE001 - 默认策略：记录后继续
+                    if on_error == "block":
+                        outcome.behavior = "deny"
+                        outcome.message = f"PreToolUse hook failed: {exc}"
+                        break
+                    outcome.errors.append(str(exc))
+                    continue
+            else:
+                ok, raw, error, _timed = _callWithTimeout(hook, dict(payload), timeout_ms)
+                if not ok:
+                    if on_error == "block":
+                        outcome.behavior = "deny"
+                        outcome.message = f"PreToolUse hook failed or timed out: {error}"
+                        break
+                    outcome.errors.append(error)
+                    continue
             if raw is None:
                 continue
             if isinstance(raw, PreToolUseOutcome):
