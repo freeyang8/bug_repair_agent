@@ -9,6 +9,8 @@ import pytest
 # 沙箱里以 srt-sandbox 身份跑测试时这些文件不可读（这是预期行为），
 # 读失败会中断收集，所以显式关掉：测试自己会注入需要的假密钥。
 os.environ.setdefault("DEEPEVAL_DISABLE_DOTENV", "1")
+# 必须在任何 ShellRuntime 创建之前（fixture 太晚：server 在 import 时就建好单例）
+os.environ.setdefault("BUG_REPAIR_AGENT_SANDBOX", "off")
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -104,6 +106,12 @@ def _isolated_workspace(tmp_path, monkeypatch):
 def _isolated_shell_runtime(monkeypatch):
     """Shell Runtime：清空开关与任务注册表，避免跨用例泄漏后台进程。"""
     for k in (
+        "BUG_REPAIR_AGENT_SANDBOX_NODE",
+        "BUG_REPAIR_AGENT_SANDBOX_ENTRY",
+        "BUG_REPAIR_AGENT_SANDBOX_SCRATCH",
+        "BUG_REPAIR_AGENT_SANDBOX_ALLOWED_DOMAINS",
+        "BUG_REPAIR_AGENT_SHELL_MAX_MEMORY_MB",
+        "BUG_REPAIR_AGENT_SHELL_MAX_PROCESSES",
         "BUG_REPAIR_AGENT_SHELL",
         "BUG_REPAIR_AGENT_SHELL_ENABLED",
         "BUG_REPAIR_AGENT_SHELL_DEFAULT_TIMEOUT_MS",
@@ -114,6 +122,7 @@ def _isolated_shell_runtime(monkeypatch):
         monkeypatch.delenv(k, raising=False)
     import shell_runtime
 
+    shell_runtime.resetProbeCache()
     shell_runtime.resetForTests()
     yield
     shell_runtime.resetForTests()

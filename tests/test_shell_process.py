@@ -36,9 +36,11 @@ def test_build_command_appends_sentinel():
 
 def test_capabilities_are_honest():
     caps = capabilities()
-    assert caps["sandbox"] is False
-    assert caps["quotas"] is False
-    assert "唯一防线" in caps["notes"]
+    assert caps["sandbox"]["mode"] == "off"       # conftest 强制关闭
+    assert caps["sandbox"]["available"] is False
+    assert caps["quotas"]["memoryMb"] >= 0
+    assert caps["quotas"]["coversSandboxTree"] is True
+    assert "只包裹 Bash" in caps["notes"]
     assert caps["platform"] == "win32"
 
 
