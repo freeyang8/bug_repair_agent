@@ -352,7 +352,22 @@ class WorkspaceManager:
                 ensure_ascii=False,
             ),
         )
-        return self._commit(session_id, updated)
+        result = self._commit(session_id, updated)
+        if updated.permissions.mode != ctx.permissions.mode:
+            self._recordModeChange(session_id, ctx.permissions.mode, updated.permissions.mode)
+        return result
+
+    @staticmethod
+    def _recordModeChange(session_id, before: str, after: str) -> None:
+        """模式变更进 transcript：脱敏后的事件流是排查权限问题的唯一线索。"""
+        try:
+            from agent_logging import recordSessionEvent
+
+            recordSessionEvent(
+                str(session_id), "permission_mode_changed", **{"from": before, "to": after}
+            )
+        except Exception:
+            pass
 
     def set_trust(self, session_id, status: str) -> WorkspaceContext:
         if status not in trust.TRUST_STATUSES:
