@@ -191,6 +191,17 @@ class ToolDispatcher:
             effective_use = dataclasses.replace(tool_use, input=payload)
             pre = self.hooks.run_pre_tool_use(effective_use, context)
             if pre.behavior == "deny":
+                blocked = PermissionResult.deny(
+                    pre.message or "Tool use blocked by PreToolUse hook.",
+                    reason="pre_tool_use_hook",
+                )
+                self._permissionEvent(context, "permission_denied", effective_use, "deny", blocked)
+                try:
+                    self.hooks.run_permission_denied(
+                        effective_use, blocked, context, blocked.message
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
                 raise PermissionDenied(
                     pre.message or "Tool use blocked by PreToolUse hook.",
                     details={"reason": "pre_tool_use_hook"},
@@ -295,7 +306,7 @@ class ToolDispatcher:
                     pass
             self._permissionEvent(context, "permission_requested", tool_use, "ask", permission)
             started = time.perf_counter()
-            resolved = self._ask(tool_use, permission, context)
+            resolved = self._resolveAsk(tool_use, permission, context)
             duration_ms = int((time.perf_counter() - started) * 1000)
             self._permissionEvent(
                 context,
@@ -306,12 +317,56 @@ class ToolDispatcher:
                 duration_ms=duration_ms,
             )
             permission = resolved
+        elif (
+            permission.allowed
+            and permission.reason == "bypass"
+            and self.hooks.has_permission_request()
+        ):
+            # 存在 PermissionRequest Hook 时，bypass 的豁免被撤销
+            permission = self._resolveBypass(tool_use, permission, context)
 
         if permission.denied:
             if not asked:
                 self._permissionEvent(context, "permission_denied", tool_use, "deny", permission)
-            raise self._permissionError(permission, tool_use, context)
+            error = self._permissionError(permission, tool_use, context)
+            try:
+                self.hooks.run_permission_denied(tool_use, permission, context, error.message)
+            except Exception:  # noqa: BLE001 - 观察者失败不影响拒绝
+                pass
+            raise error
         return permission
+
+    def _resolveAsk(
+        self, tool_use: ToolUse, permission: PermissionResult, context: ToolContext
+    ) -> PermissionResult:
+        """PermissionRequest Hook 先于审批通道；Hook 回 ask 才进 broker。"""
+        outcome = self.hooks.run_permission_request(tool_use, permission, context)
+        if outcome.behavior == "deny":
+            return PermissionResult.deny(
+                outcome.message or "Tool use blocked by PermissionRequest hook.",
+                reason=outcome.reason or "permission_request_hook",
+            )
+        if outcome.behavior == "allow":
+            return PermissionResult.allow(reason=outcome.reason or "permission_request_hook")
+        return self._ask(tool_use, permission, context)
+
+    def _resolveBypass(
+        self, tool_use: ToolUse, permission: PermissionResult, context: ToolContext
+    ) -> PermissionResult:
+        outcome = self.hooks.run_permission_request(tool_use, permission, context)
+        if outcome.behavior == "deny":
+            return PermissionResult.deny(
+                outcome.message or "Tool use blocked by PermissionRequest hook.",
+                reason=outcome.reason or "permission_request_hook",
+            )
+        if outcome.behavior == "allow":
+            return permission
+        # bypass 下没有交互通道：Hook 回 ask 按拒绝处理，不能悄悄放行
+        return PermissionResult.deny(
+            "PermissionRequest hook asked for approval, but bypassPermissions has no approval "
+            "channel; refusing to run.",
+            reason="permission_request_hook",
+        )
 
     @staticmethod
     def _sourceForReason(reason: str | None) -> str:

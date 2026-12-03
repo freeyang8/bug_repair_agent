@@ -46,6 +46,7 @@ from .filestate import (
 )
 from .hooks import (
     HookManager,
+    PermissionRequestOutcome,
     PostToolBatchOutcome,
     PostToolUseOutcome,
     PreToolUseOutcome,
@@ -177,6 +178,7 @@ __all__ = [
     "PreToolUseOutcome",
     "PostToolUseOutcome",
     "PostToolBatchOutcome",
+    "PermissionRequestOutcome",
     # 写事务
     "write_transaction",
     "WriteOutcome",

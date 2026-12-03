@@ -23,6 +23,8 @@ ENV_BLOCK_READS = "BUG_REPAIR_AGENT_BLOCK_READS_OUTSIDE"
 ENV_BLOCK_WRITES = "BUG_REPAIR_AGENT_BLOCK_WRITES_OUTSIDE"
 # 命令行规则：JSON 数组，元素为 {"behavior": "...", "rule": "..."} 或纯字符串（按 allow）
 ENV_RULES_CLI = "BUG_REPAIR_AGENT_RULES_CLI"
+# bypassPermissions 的额外开关：默认关，只能由 --dangerously-skip-permissions 打开
+ENV_ALLOW_BYPASS = "BUG_REPAIR_AGENT_ALLOW_BYPASS"
 
 
 def truthy(value) -> bool:
@@ -36,6 +38,12 @@ def envList(name: str) -> list[str]:
     if not raw:
         return []
     return [item for item in raw.split(os.pathsep) if item.strip()]
+
+
+def bypassAllowed(env=None) -> bool:
+    """bypassPermissions 的额外开关；未打开时该模式不可用。"""
+    source = os.environ if env is None else env
+    return truthy(source.get(ENV_ALLOW_BYPASS))
 
 
 def defaultsFromEnv(project_root) -> dict:

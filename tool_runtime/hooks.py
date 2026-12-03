@@ -1,11 +1,18 @@
-"""工具生命周期钩子：PreToolUse / PostToolUse / PostToolUseFailure / PostToolBatch。"""
+"""工具生命周期钩子：PreToolUse / PostToolUse / PostToolUseFailure / PostToolBatch /
+PermissionRequest / PermissionDenied。
+
+两条权限钩子的语义与其余钩子不同：
+  - PermissionRequest 在"权限层已经决定要问"之后、审批通道之前运行，可以 allow / deny / ask
+  - PermissionDenied 是观察者：最终拒绝后触发，不能撤销拒绝
+  - 超时 = 没答复 = 失败；`on_error="block"` 时失败直接拒绝（fail-closed）
+"""
 from __future__ import annotations
 
 import threading
 from dataclasses import dataclass, field
 from typing import Callable, Iterable
 
-from .types import ToolContext, ToolResult, ToolUse
+from .types import PermissionResult, ToolContext, ToolResult, ToolUse
 
 
 @dataclass
@@ -33,6 +40,16 @@ class PostToolBatchOutcome:
     errors: list[str] = field(default_factory=list)
 
 
+@dataclass
+class PermissionRequestOutcome:
+    behavior: str = "ask"  # allow | deny | ask
+    message: str | None = None
+    reason: str | None = None
+    errors: list[str] = field(default_factory=list)
+    timed_out: bool = False
+    failed: bool = False
+
+
 class HookManager:
     """钩子只做观察与补充，不允许撤销已经发生的文件副作用。"""
 
@@ -42,6 +59,8 @@ class HookManager:
         self._post: list[Callable] = []
         self._post_failure: list[Callable] = []
         self._post_batch: list[Callable] = []
+        self._permission_request: list[tuple[Callable, int, str]] = []
+        self._permission_denied: list[tuple[Callable, int, str]] = []
 
     # ---------------------------------------------------------- 注册
 
@@ -57,11 +76,29 @@ class HookManager:
     def register_post_tool_batch(self, fn: Callable) -> None:
         self._add(self._post_batch, fn)
 
+    def register_permission_request(
+        self, fn: Callable, *, timeout_ms: int = 10_000, on_error: str = "block"
+    ) -> None:
+        self._addPolicy(self._permission_request, fn, timeout_ms, on_error)
+
+    def register_permission_denied(
+        self, fn: Callable, *, timeout_ms: int = 5_000, on_error: str = "log"
+    ) -> None:
+        self._addPolicy(self._permission_denied, fn, timeout_ms, on_error)
+
     def _add(self, bucket: list, fn: Callable) -> None:
         if not callable(fn):
             raise TypeError("hook must be callable")
         with self._lock:
             bucket.append(fn)
+
+    def _addPolicy(self, bucket: list, fn: Callable, timeout_ms: int, on_error: str) -> None:
+        if not callable(fn):
+            raise TypeError("hook must be callable")
+        if on_error not in ("block", "log"):
+            raise ValueError(f"unknown on_error policy: {on_error!r}")
+        with self._lock:
+            bucket.append((fn, max(1, int(timeout_ms)), on_error))
 
     def clear(self) -> None:
         with self._lock:
@@ -69,6 +106,8 @@ class HookManager:
             self._post.clear()
             self._post_failure.clear()
             self._post_batch.clear()
+            self._permission_request.clear()
+            self._permission_denied.clear()
 
     def counts(self) -> dict:
         with self._lock:
@@ -77,7 +116,13 @@ class HookManager:
                 "post_tool_use": len(self._post),
                 "post_tool_use_failure": len(self._post_failure),
                 "post_tool_batch": len(self._post_batch),
+                "permission_request": len(self._permission_request),
+                "permission_denied": len(self._permission_denied),
             }
+
+    def has_permission_request(self) -> bool:
+        with self._lock:
+            return bool(self._permission_request)
 
     # ---------------------------------------------------------- 执行
 
@@ -215,6 +260,128 @@ class HookManager:
                 if raw.get("system_message"):
                     outcome.system_message = raw["system_message"]
         return outcome
+
+    # ---------------------------------------------------------- 权限钩子
+
+    def run_permission_request(
+        self, tool_use: ToolUse, permission: PermissionResult, context: ToolContext
+    ) -> PermissionRequestOutcome:
+        """在审批通道之前运行；deny 最先返回，其次 allow，默认 ask。"""
+        with self._lock:
+            hooks = list(self._permission_request)
+        payload = {
+            "hook": "PermissionRequest",
+            "tool_name": tool_use.name,
+            "tool_use_id": tool_use.id,
+            "input": dict(tool_use.input or {}),
+            "reason": permission.reason,
+            "message": permission.message,
+            "suggestions": list(permission.suggestions or ()),
+            "session_id": context.session_id,
+        }
+        outcome = PermissionRequestOutcome()
+        allowed: PermissionRequestOutcome | None = None
+        for hook, timeout_ms, on_error in hooks:
+            ok, raw, error, timed_out = _callWithTimeout(hook, dict(payload), timeout_ms)
+            if not ok:
+                outcome.errors.append(error)
+                outcome.failed = True
+                outcome.timed_out = outcome.timed_out or timed_out
+                if on_error == "block":
+                    return PermissionRequestOutcome(
+                        behavior="deny",
+                        message=f"PermissionRequest hook failed or timed out: {error}",
+                        reason="permission_request_hook_failed",
+                        errors=list(outcome.errors),
+                        timed_out=outcome.timed_out,
+                        failed=True,
+                    )
+                continue
+            behavior, message, reason = _permissionBehavior(raw)
+            if behavior == "deny":
+                return PermissionRequestOutcome(
+                    behavior="deny",
+                    message=message or "Tool use blocked by PermissionRequest hook.",
+                    reason=reason or "permission_request_hook",
+                    errors=list(outcome.errors),
+                    timed_out=outcome.timed_out,
+                    failed=outcome.failed,
+                )
+            if behavior == "allow":
+                allowed = PermissionRequestOutcome(
+                    behavior="allow",
+                    message=message,
+                    reason=reason or "permission_request_hook",
+                    errors=list(outcome.errors),
+                    timed_out=outcome.timed_out,
+                    failed=outcome.failed,
+                )
+        if allowed is not None:
+            return allowed
+        outcome.behavior = "ask"
+        return outcome
+
+    def run_permission_denied(
+        self,
+        tool_use: ToolUse,
+        permission: PermissionResult,
+        context: ToolContext,
+        message: str | None = None,
+    ) -> list[str]:
+        """最终拒绝后的观察者：只记录，不能撤销拒绝。"""
+        with self._lock:
+            hooks = list(self._permission_denied)
+        payload = {
+            "hook": "PermissionDenied",
+            "tool_name": tool_use.name,
+            "tool_use_id": tool_use.id,
+            "input": dict(tool_use.input or {}),
+            "reason": permission.reason,
+            "rule": permission.rule,
+            "message": message or permission.message,
+            "session_id": context.session_id,
+        }
+        errors: list[str] = []
+        for hook, timeout_ms, _on_error in hooks:
+            ok, _raw, error, _timed_out = _callWithTimeout(hook, dict(payload), timeout_ms)
+            if not ok:
+                errors.append(error)
+        return errors
+
+
+def _callWithTimeout(fn: Callable, payload: dict, timeout_ms: int):
+    """在工作线程里跑钩子；超时按失败处理（没答复不是放行）。"""
+    box: dict = {}
+
+    def run():
+        try:
+            box["value"] = fn(payload)
+        except Exception as exc:  # noqa: BLE001 - 钩子异常统一记为失败
+            box["error"] = exc
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(max(1, int(timeout_ms)) / 1000.0)
+    if worker.is_alive():
+        return False, None, f"timeout after {timeout_ms} ms", True
+    if "error" in box:
+        return False, None, str(box["error"]), False
+    return True, box.get("value"), "", False
+
+
+def _permissionBehavior(raw) -> tuple[str, str | None, str | None]:
+    if isinstance(raw, PermissionRequestOutcome):
+        return raw.behavior, raw.message, raw.reason
+    if isinstance(raw, dict):
+        behavior = str(raw.get("behavior") or "ask")
+        if behavior not in ("allow", "deny", "ask"):
+            behavior = "ask"
+        return behavior, raw.get("message"), raw.get("reason")
+    if isinstance(raw, str):
+        text = raw.strip().lower()
+        if text in ("allow", "deny", "ask"):
+            return text, None, None
+    return "ask", None, None
 
 
 hooks = HookManager()

@@ -23,7 +23,7 @@ from .boundary import (
     matchesSensitive,
     sensitiveReason,
 )
-from .config import defaultsFromEnv, envList, truthy
+from .config import bypassAllowed, defaultsFromEnv, envList, truthy
 from .context import (
     DIRECTORY_SOURCES,
     TRUST_STATUSES,
@@ -134,6 +134,7 @@ __all__ = [
     "sandboxPlan",
     "setSandbox",
     # config
+    "bypassAllowed",
     "defaultsFromEnv",
     "envList",
     "truthy",
