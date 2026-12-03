@@ -16,6 +16,15 @@ from pathlib import Path
 
 from . import process as shell_process
 from .config import ShellConfig
+from .sandbox import (
+    SandboxConfig,
+    SandboxPolicy,
+    detectProxyDenial,
+    formatViolations,
+    parseViolations,
+    removeCommandScript,
+    removeSettings,
+)
 from .output import OutputBuffer, decodeOutput, formatResult
 from .tasks import ShellTask, TaskRegistry
 
@@ -104,15 +113,21 @@ class _RawSink:
 
 
 class ShellRuntime:
-    def __init__(self, config: ShellConfig | None = None, registry: TaskRegistry | None = None) -> None:
+    def __init__(
+        self,
+        config: ShellConfig | None = None,
+        registry: TaskRegistry | None = None,
+        sandbox_config: SandboxConfig | None = None,
+    ) -> None:
         self.config = config or ShellConfig()
+        self.sandbox_config = sandbox_config or SandboxConfig.fromEnv()
         self.registry = registry or TaskRegistry()
         self._lock = threading.RLock()
         self._notifications: dict[str, list[dict]] = {}
 
     @classmethod
     def fromEnv(cls) -> "ShellRuntime":
-        return cls(ShellConfig.fromEnv())
+        return cls(ShellConfig.fromEnv(), sandbox_config=SandboxConfig.fromEnv())
 
     # ---------------------------------------------------------- 执行
 
@@ -125,13 +140,23 @@ class ShellRuntime:
         *,
         timeout_ms: int | None = None,
         run_in_background: bool = False,
+        sandbox: SandboxPolicy | None = None,
     ) -> RunOutcome:
         if not self.config.enabled:
             raise RuntimeError("shell runtime is disabled (BUG_REPAIR_AGENT_SHELL_ENABLED=0)")
 
         effective_timeout = self.config.clamp_timeout(timeout_ms)
         nonce = uuid.uuid4().hex[:10]
-        spawned = shell_process.spawn(command, cwd, self.config, nonce)
+        spawned = shell_process.spawn(
+            command,
+            cwd,
+            self.config,
+            nonce,
+            sandbox=sandbox,
+            sandbox_config=self.sandbox_config,
+            settings_dir=_home() / "sandbox",
+            session_id=str(session_id),
+        )
 
         task = ShellTask(
             session_id=str(session_id),
@@ -142,6 +167,8 @@ class ShellRuntime:
             pid=spawned.proc.pid,
             backgrounded=bool(run_in_background),
             spawn=spawned,
+            sandbox_applied=spawned.sandbox_applied,
+            sandbox_reason=spawned.sandbox_reason,
         )
         raw = _RawSink(self._rawPath(task), min(self.config.output_file_cap, MAX_OUTPUT_FILE_BYTES))
         task.info = {"raw": raw}
@@ -190,6 +217,7 @@ class ShellRuntime:
             new_cwd=task.new_cwd,
             output_path=task.output_path,
             truncated=task.stdout.total_chars > self.config.output_max_chars,
+            info=self._sandboxInfo(task),
         )
 
     def _backgroundOutcome(self, task: ShellTask, *, note: str) -> RunOutcome:
@@ -204,6 +232,7 @@ class ShellRuntime:
                 f"Use TaskOutput(task_id='{task.task_id}') to read output, TaskStop to stop it."
             ),
             output_path=None,
+            info=self._sandboxInfo(task),
         )
 
     # ---------------------------------------------------------- 查询 / 控制
@@ -274,7 +303,7 @@ class ShellRuntime:
         return {"stopped": len(targets), "session_id": session_id}
 
     def capabilities(self) -> dict:
-        caps = shell_process.capabilities(self.config)
+        caps = shell_process.capabilities(self.config, self.sandbox_config)
         caps.update(
             {
                 "enabled": self.config.enabled,
@@ -341,6 +370,20 @@ class ShellRuntime:
         cwd, _ = task.stdout.extractSentinel(prefix)
         task.new_cwd = cwd
         task.status = "killed" if task.stop_requested else ("completed" if task.exit_code == 0 else "failed")
+
+        if task.sandbox_applied:
+            stderr_text = task.stderr.head_text + "\n" + task.stderr.tail_text
+            task.violations = parseViolations(stderr_text)
+            if not task.violations:
+                proxy_hit = detectProxyDenial(stderr_text + "\n" + task.stdout.tail_text)
+                if proxy_hit:
+                    task.violations = [proxy_hit]
+            # srt 自己起不来时 bash 根本没跑，哨兵必然缺席
+            if cwd is None and task.status != "killed":
+                task.sandbox_start_failed = True
+                task.status = "failed"
+        self._cleanupSandbox(task)
+
         task.output_path = self._persist(task)
 
         if task.backgrounded:
@@ -362,6 +405,13 @@ class ShellRuntime:
         extra = []
         if task.new_cwd and str(task.new_cwd) != str(task.cwd):
             extra.append(f"cwd: {task.new_cwd}")
+        if task.violations:
+            extra.append(formatViolations(task.violations))
+        if task.sandbox_start_failed:
+            extra.append(
+                "[sandbox] the sandbox failed to start this command; see stderr above. "
+                "Nothing was executed."
+            )
         if task.output_path:
             extra.append(f"full_output: {task.output_path} (use TaskOutput to page)")
         return formatResult(
@@ -374,6 +424,27 @@ class ShellRuntime:
             note=note,
             extra=extra,
         )
+
+    def _sandboxInfo(self, task: ShellTask) -> dict:
+        if task.spawn is None:
+            return {}
+        return {
+            "sandbox": {
+                "applied": task.sandbox_applied,
+                "mechanism": "srt-win" if os.name == "nt" else "srt",
+                "mode": self.sandbox_config.mode,
+                "reason": task.sandbox_reason,
+                "violations": list(task.violations),
+                "start_failed": task.sandbox_start_failed,
+            }
+        }
+
+    def _cleanupSandbox(self, task: ShellTask) -> None:
+        spawn = task.spawn
+        if spawn is None:
+            return
+        removeSettings(getattr(spawn, "settings_path", None))
+        removeCommandScript(getattr(spawn, "script_path", None))
 
     def _rawPath(self, task: ShellTask) -> Path:
         return Path(tempfile.gettempdir()) / f"bra-shell-{task.task_id}.raw"
