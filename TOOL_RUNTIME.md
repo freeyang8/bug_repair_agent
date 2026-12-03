@@ -91,16 +91,23 @@ Tool Runtime 只调用 `agent_logging.recordTranscript / logForDebugging / redac
   ask 规则 → allow 规则 → 权限模式。
 - `bypassPermissions` 不能绕过敏感路径与符号链接检查。
 - 内容策略（`content_policies`）可在放行前改写 `content` / `new_string`，改写结果会重新校验。
+- 规则来自五层（user / project / local / cli / session），由 `RuleStore` 合并后写回
+  `PermissionManager.rules`；文本语法与合并语义见 `PERMISSIONS.md`。
+- 最终落到 ask 的调用先过 PermissionRequest Hook，再进审批通道（HTTP + 前端卡片）；
+  **超时即拒绝**。没有审批通道时返回 `permission_required`。
 
 权限模式：`default` / `acceptEdits`（默认，工作目录内自动接受编辑）/ `plan`（拒绝写入）/
-`dontAsk`（需要询问的一律拒绝）/ `auto`（工作目录内等同 acceptEdits）/
-`bypassPermissions`（跳过普通交互确认，但不跳过敏感路径、叶子符号链接与工作根边界）。
+`dontAsk`（需要询问的一律拒绝）/ `auto`（根内等同 acceptEdits，其余 ask 交给分类器，
+分类器不可用即拒绝）/ `bypassPermissions`（跳过普通交互确认，但不跳过敏感路径、
+叶子符号链接、工作根边界、PermissionRequest Hook 与沙箱；需要
+`--dangerously-skip-permissions` 或 `BUG_REPAIR_AGENT_ALLOW_BYPASS=1` 才能启用）。
 
 ---
 
 ## 5. 错误码
 
-`validation_error`、`permission_denied`、`permission_required`、`sandbox_violation`、
+`validation_error`、`permission_denied`、`permission_required`、`approval_denied`、
+`approval_timeout`、`sandbox_violation`、
 `execution_error`、`tool_not_found`、`tool_disabled`、`schema_load_error`、
 `file_not_found`、`is_directory`、`binary_file`、`too_large`、`no_changes`、`stale_file`、
 `string_not_found`、`ambiguous_match`、
@@ -116,6 +123,11 @@ Tool Runtime 只调用 `agent_logging.recordTranscript / logForDebugging / redac
 - 惰性 Schema 与缓存；加载失败抛 `schema_load_error`（不缓存、不静默）
 - ToolSearch（关键词 / 别名 / searchHint / 中文描述）、`select:` 精确选择、tool_reference、预算、曝光
 - Dispatcher：统一校验、权限、四类 Hook、结构化错误、`tool_use_id` 关联、批量并发
+- 权限规则层：`Tool(content)` 文本语法、五层来源、项目层只收紧、会话层规则作用域隔离
+- 审批通道：`ApprovalBroker` + `/approvals` 端点 + 前端卡片；四种裁决、超时即拒绝
+- 两类权限 Hook：PermissionRequest（可 allow/deny/ask、超时按失败）与 PermissionDenied（只观察）
+- `auto` 模式分类器：严格 JSON、输入截断、只缓存 allow、不可用即拒绝
+- 权限事件进 Transcript：`permission_requested / granted / denied / mode_changed`
 - ResultManager：字符预算、截断预览、超大结果落盘（`<home>/tool_results/<session>/<tool_use_id>.json`）
 - 路径层 / 权限层 / readFileState / writePermissionStash / 路径级文件锁 / 文件历史
 - Workspace 接入：工作根来自 `ToolContext`（cwd + 追加目录），restricted 与两个 block 开关

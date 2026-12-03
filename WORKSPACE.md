@@ -124,8 +124,12 @@ The path is outside the working directories. Ask the user to add this directory 
 | `acceptEdits`（默认） | 工作根内自动接受编辑，根外询问 |
 | `plan` | 禁止任何写入 |
 | `dontAsk` | 需要询问的操作直接拒绝（不弹授权） |
-| `auto` | 工作根内等同 `acceptEdits`（本项目无额外自动判定） |
-| `bypassPermissions` | 跳过普通交互式确认；**不**跳过敏感路径、叶子符号链接、工作根边界 |
+| `auto` | 根内等同 `acceptEdits`；其余 ask 交给分类器，不可用即拒绝（fail-closed） |
+| `bypassPermissions` | 跳过普通交互式确认；**不**跳过敏感路径、叶子符号链接、工作根边界、PermissionRequest Hook 与沙箱；需要额外开关 |
+
+`bypassPermissions` 默认不可用：`BUG_REPAIR_AGENT_ALLOW_BYPASS=1` 或
+`--dangerously-skip-permissions` 才能启用，否则构造与切换都返回
+`bypass_not_allowed`（HTTP 403）。规则语法、审批通道与事件见 `PERMISSIONS.md`。
 
 判定顺序固定：deny 规则 → 敏感路径 → 叶子符号链接 → plan → 工作根边界 →
 ask 规则 → allow 规则 → 模式。deny 永远优先。
@@ -155,9 +159,10 @@ ask 规则 → allow 规则 → 模式。deny 永远优先。
 - 存 `<home>/trust.json`，按项目真实路径记录 `trusted / untrusted / unknown`
 - 默认 `unknown`，按不可信处理（fail-closed）
 - 项目配置读 `<cwd>/.bug_repair_agent/settings.json`，**只有 trusted 才采纳**
-- 采纳时只能**收紧**：`block*` 开关、`restricted=true`
-- 项目配置里的 `mode`、`additionalDirectories`、`hooks` 一律忽略并审计
-  （避免项目自己给自己扩权）
+- 本机私有配置读 `<cwd>/.bug_repair_agent/settings.local.json`，同样只有 trusted 才采纳
+- 采纳时只能**收紧**：`block*` 开关、`restricted=true`、`permissions.ask / deny` 规则
+- 项目配置里的 `mode`、`additionalDirectories`、`hooks` 一律忽略并审计；
+  `permissions.allow` 同样忽略并记 `project_rule_ignored`
 - Trust ≠ 目录授权：项目可信也不代表能读写工作根之外的路径
 
 ---
@@ -201,15 +206,19 @@ HTTP（全部在服务端判定，前端只发起）：
 | POST | `/workspace/{sid}/permissions` | restricted / mode / 两个 block 开关 |
 | POST | `/workspace/{sid}/trust` | trusted / untrusted / unknown |
 | GET | `/workspace/{sid}/audit?limit=` | 审计事件 |
+| GET | `/approvals/{sid}/pending` | 挂起的审批请求 |
+| POST | `/approvals/{sid}/{aid}/decide` | `allow_once / allow_always / deny_once / deny_always` |
 
 错误码映射：`duplicate_directory` / `directory_already_covered` / `cannot_remove_cwd` → 409，
-`not_authorized` / `sensitive_path` → 403，`not_found` → 404，其余 400。
+`not_authorized` / `sensitive_path` / `bypass_not_allowed` → 403，`not_found` → 404，其余 400。
+审批端点：`approval_not_found` → 404，`approval_already_decided` / `approval_expired` → 409。
 
 CLI：
 
 ```bash
 python run.py --cwd D:/Projects/App --add-dir D:/Projects/Shared \
-              --restricted --permission-mode acceptEdits --trust trusted
+              --restricted --permission-mode acceptEdits --trust trusted \
+              --allow 'Bash(pytest:*)' --deny 'Bash(rm:*)'
 ```
 
 参数经环境变量传给服务进程（`uvicorn.run("server:api")` 会按字符串再导入模块，
@@ -264,6 +273,8 @@ reason / matched_rule / restricted / workspace_root / source / detail`。
 - Path Resolver：相对/绝对、`.`/`..`、真实路径、拼写全集、不存在的目标、跨盘符/UNC
 - 边界检查（realpath + 分隔符）、敏感路径（含动态状态目录）、叶子符号链接
 - 权限模式 6 种、allow/ask/deny 规则、restricted 与两个独立 block 开关
+- 五层权限规则（user / project / local / cli / session）与文本语法；会话层规则随重置清空
+- 审批通道（HTTP + 前端卡片）、两类权限 Hook、`auto` 分类器、bypass 额外开关
 - Workspace Trust + 项目配置（只收紧）
 - Read / Write / Edit 统一接入；写入前二次复查；沙箱适配接口
 - `/add-dir` 等 HTTP 接口、CLI 参数、前端面板、审计查询
