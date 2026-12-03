@@ -98,6 +98,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="拒绝规则，可重复。例：--deny 'Bash(rm:*)'",
     )
     parser.add_argument(
+        "--dangerously-skip-permissions",
+        dest="dangerously_skip_permissions",
+        action="store_true",
+        help="打开 bypassPermissions 的额外开关；不加这个参数时该模式不可用",
+    )
+    parser.add_argument(
         "--untrust",
         dest="trust",
         action="store_const",
@@ -113,9 +119,21 @@ def _absolute(path: str) -> str:
     return str(Path(path).expanduser().resolve())
 
 
+def bypassGuardError(args) -> str | None:
+    """bypassPermissions 需要显式开关：返回错误文案，None 表示放行。"""
+    if args.permission_mode == "bypassPermissions" and not args.dangerously_skip_permissions:
+        return (
+            "bypassPermissions requires --dangerously-skip-permissions "
+            "(or BUG_REPAIR_AGENT_ALLOW_BYPASS=1)."
+        )
+    return None
+
+
 def apply_workspace_env(args) -> None:
     """把 CLI 参数落成环境变量，由 server 的 lifespan 读取。"""
     os.environ.setdefault(workspace_config.ENV_ORIGINAL_CWD, os.getcwd())
+    if args.dangerously_skip_permissions:
+        os.environ[workspace_config.ENV_ALLOW_BYPASS] = "1"
     if args.cwd:
         os.environ[workspace_config.ENV_CWD] = _absolute(args.cwd)
     if args.add_dir:
@@ -143,6 +161,10 @@ def apply_workspace_env(args) -> None:
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
+    error = bypassGuardError(args)
+    if error:
+        print(error, file=sys.stderr)
+        return 2
     agent_logging.applyCliFlags(
         debug=args.debug,
         debug_to_stderr=args.debug_to_stderr,

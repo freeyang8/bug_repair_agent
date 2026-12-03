@@ -17,6 +17,7 @@ from typing import Callable, Sequence
 
 from . import audit, trust
 from .boundary import DEFAULT_SENSITIVE_PATTERNS, dynamicSensitivePatterns, matchesSensitive
+from .config import bypassAllowed
 from .context import (
     WorkspaceContext,
     WorkspaceDirectoryEntry,
@@ -117,6 +118,12 @@ class WorkspaceManager:
         original = expand_path(original_cwd) if original_cwd else base
         if permission_mode not in _permission_modes():
             raise ValueError(f"unknown permission mode: {permission_mode!r}")
+        if permission_mode == "bypassPermissions" and not bypassAllowed():
+            raise WorkspaceError(
+                "bypassPermissions requires BUG_REPAIR_AGENT_ALLOW_BYPASS=1 "
+                "(start with --dangerously-skip-permissions).",
+                code="bypass_not_allowed",
+            )
         if trust_status is not None and trust_status not in trust.TRUST_STATUSES:
             raise ValueError(f"unknown trust status: {trust_status!r}")
 
@@ -310,6 +317,12 @@ class WorkspaceManager:
                 raise WorkspaceError(
                     f"Unknown permission mode: {mode!r}. Expected one of {list(_permission_modes())}.",
                     code="invalid_permission_mode",
+                )
+            if mode == "bypassPermissions" and not bypassAllowed():
+                raise WorkspaceError(
+                    "bypassPermissions requires BUG_REPAIR_AGENT_ALLOW_BYPASS=1 "
+                    "(start with --dangerously-skip-permissions).",
+                    code="bypass_not_allowed",
                 )
             changes["permissions"] = ctx.permissions.replace(mode=mode)
         permissions = changes.pop("permissions", ctx.permissions)

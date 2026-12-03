@@ -93,6 +93,8 @@ def _isolated_workspace(tmp_path, monkeypatch):
         "BUG_REPAIR_AGENT_TRUST",
         "BUG_REPAIR_AGENT_BLOCK_READS_OUTSIDE",
         "BUG_REPAIR_AGENT_BLOCK_WRITES_OUTSIDE",
+        "BUG_REPAIR_AGENT_RULES_CLI",
+        "BUG_REPAIR_AGENT_ALLOW_BYPASS",
     ):
         monkeypatch.delenv(k, raising=False)
     import workspace

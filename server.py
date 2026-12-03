@@ -533,6 +533,7 @@ _WORKSPACE_HTTP = {
     "not_a_directory": 400,
     "invalid_path": 400,
     "invalid_permission_mode": 400,
+    "bypass_not_allowed": 403,
     "invalid_trust_status": 400,
 }
 
@@ -568,6 +569,7 @@ def workspace_capabilities():
         "sandbox": caps.to_dict(),
         "shell": shell.capabilities() if shell is not None else {"enabled": False},
         "permission_modes": list(PERMISSION_MODES),
+        "bypass_allowed": workspace.bypassAllowed(),
         "trust_statuses": list(workspace.TRUST_STATUSES),
         "sensitive_patterns": list(workspace.DEFAULT_SENSITIVE_PATTERNS),
         "project_settings_path": workspace.PROJECT_SETTINGS_PATH,
