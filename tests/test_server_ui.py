@@ -28,6 +28,20 @@ def test_static_assets_served():
     assert "collectContextData" not in js.text  # 前端只调接口，不含后端逻辑
 
 
+def test_ui_has_approval_card_and_mode_selector():
+    js = (server.WEB_DIR / "app.js").read_text(encoding="utf-8")
+    css = (server.WEB_DIR / "style.css").read_text(encoding="utf-8")
+    html = (server.WEB_DIR / "index.html").read_text(encoding="utf-8")
+    assert "/pending" in js and "/decide" in js
+    for decision in ("allow_once", "allow_always", "deny_once", "deny_always"):
+        assert decision in js
+    assert "bypassPermissions" in js
+    assert "mode-menu" in js
+    assert ".approval-actions" in css
+    assert 'id="approvals"' in html
+    assert 'id="modeMenu"' not in html  # 菜单是动态创建的
+
+
 def test_sessions_lists_saved_session(tmp_path, monkeypatch):
     monkeypatch.setattr(session_store, "SESSIONS_DIR", tmp_path)
     payload = [
