@@ -100,6 +100,8 @@ node .sandbox-runtime/node_modules/@anthropic-ai/sandbox-runtime/dist/cli.js win
   所以 `cat ~/.ssh/id_rsa` 在沙箱里读的是 `<project>/.ssh/...`；要验证凭据保护必须用绝对路径
 - 文件系统拒绝走 ACL，表现为 `Permission denied`，**不会**进 `<sandbox_violations>`；
   只有代理层的网络拒绝才有违规块（这条是实测补的）
+- **沙箱内跑 pytest 会遇到 deepeval 插件读 `.env` 失败**：加 `DEEPEVAL_DISABLE_DOTENV=1`，
+  或 `-p no:deepeval`（实测两者都能让 `pytest -q` 正常返回，模型自己能诊断出来）
 
 ## 8. 测试
 
