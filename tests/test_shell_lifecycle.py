@@ -68,5 +68,5 @@ def test_capabilities_endpoint_includes_shell(tmp_path, monkeypatch):
     with TestClient(server.api) as client:
         data = client.get("/workspace/capabilities").json()
     assert "shell" in data
-    assert data["shell"]["sandbox"] is False
+    assert data["shell"]["sandbox"]["mode"] == "off"
     assert data["shell"]["enabled"] is True

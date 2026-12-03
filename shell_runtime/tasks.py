@@ -30,6 +30,10 @@ class ShellTask:
     stop_requested: bool = False
     output_path: str | None = None
     new_cwd: str | None = None
+    sandbox_applied: bool = False
+    sandbox_reason: str | None = None
+    sandbox_start_failed: bool = False
+    violations: list = field(default_factory=list)
     spawn: object | None = None
     stdout: OutputBuffer = field(default_factory=OutputBuffer)
     stderr: OutputBuffer = field(default_factory=OutputBuffer)
@@ -61,6 +65,9 @@ class ShellTask:
             "output_path": self.output_path,
             "cwd": self.cwd,
             "new_cwd": self.new_cwd,
+            "sandbox_applied": self.sandbox_applied,
+            "sandbox_reason": self.sandbox_reason,
+            "violations": list(self.violations),
             "command": self.command if include_command else None,
         }
 

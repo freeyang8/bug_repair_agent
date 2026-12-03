@@ -69,9 +69,10 @@ class NullSandbox:
     def capabilities(self) -> SandboxCapabilities:
         platform = sys.platform
         notes = self._notes or (
-            "文件工具在当前进程内直接读写，未接入子进程沙箱："
-            "bwrap / sandbox-exec / AppContainer 都需要改变执行模型。"
-            "应用层 Workspace 边界与权限规则是当前唯一的强制防线。"
+            "文件工具（Read / Write / Edit）在当前进程内直接读写，没有 OS 沙箱。"
+            "Bash 拉起的子进程在 Windows 上经 srt-win 沙箱（WFP 出口围栏 + 受限令牌 + NTFS ACL）；"
+            "Linux / macOS 未实现。"
+            "对文件工具而言，应用层 Workspace 边界与权限规则仍是唯一防线。"
         )
         return SandboxCapabilities(
             platform=platform,

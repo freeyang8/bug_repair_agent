@@ -103,7 +103,9 @@ Tool Runtime 只调用 `agent_logging.recordTranscript / logForDebugging / redac
 `validation_error`、`permission_denied`、`permission_required`、`sandbox_violation`、
 `execution_error`、`tool_not_found`、`tool_disabled`、`schema_load_error`、
 `file_not_found`、`is_directory`、`binary_file`、`too_large`、`no_changes`、`stale_file`、
-`string_not_found`、`ambiguous_match`。
+`string_not_found`、`ambiguous_match`、
+`shell_unavailable`、`shell_disabled`、`task_not_found`、`task_not_owner`、
+`sandbox_unavailable`、`sandbox_required`、`sandbox_start_failed`。
 
 ---
 
@@ -120,18 +122,26 @@ Tool Runtime 只调用 `agent_logging.recordTranscript / logForDebugging / redac
   按会话生效；写入前在 `atomic_write` 之前二次复查权限与路径身份
 - 共用写事务：原子写、编码与换行保留、写前快照、写后状态、LSP 钩子、structuredPatch
 - Read / Write / Edit 全部验收项
+- Bash / TaskOutput / TaskStop：命令分类（只读表 + 结构级拒绝）、规则/敏感/边界授权、
+  前台超时转后台、任务注册表与所有权、输出 head+tail 截断与脱敏落盘、
+  Windows Job Object 杀树与配额
+- Bash 子进程沙箱（Windows）：srt-win 包裹（`-c "<bash> <script>"`）、三档模式
+  `off/available/required`、违规回传、启动失败分类；见 `SANDBOX.md`
 
 **部分实现（接口已就位，无配套基础设施）**
-- OS Sandbox：只有适配接口与能力报告（`available=False`），没有可执行的系统级隔离
+- OS Sandbox（文件工具）：只有适配接口与能力报告（`available=False`）；
+  Bash 子进程已在 Windows 接入 srt-win，但 Read / Write / Edit 仍无 OS 隔离
 - `staged`：通过 `ToolContext.features={"stage_writes"}` 触发，返回 `staged: true` 且不落盘；
   项目没有审核 UI，接受/修改后的落盘流程未实现
 - LSP：`set_lsp_notifier()` 可注入，默认 `NullLspNotifier`；未接真实语言服务器
 - `userModified`：由权限层改写内容时置位；没有交互式编辑对话框
-- 远程执行 / 后台执行：字段保留，全部为 `remote_execution=false`、`backgrounding="never"`
+- 远程执行：字段保留，`remote_execution=false`（没有远端执行器）
+- 后台执行：Bash 支持（`backgrounding="self"`）；其他工具仍为 `"never"`
 - TOCTOU：落盘前复查可收窄窗口，但未使用目录句柄，残余竞态未消除
 
 **未实现（本任务范围外）**
-- Bash / MCP / 插件 / Task / Agent 工具
+- MCP / 插件 / Task / Agent 工具
+- Linux / macOS 的进程沙箱后端
 - memory-directory 文本检查与 stamp（项目无该机制）
 - connector / 桌面下载 / 跨机器读取限制（项目无这些集成）
 - PDF 扫描件 OCR（只用 pypdf 提取文本层）

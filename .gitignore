@@ -18,3 +18,6 @@ eval_workspace/
 
 # 指标对比的临时 worktree 与产物
 .metrics/
+
+# srt 的本地安装（项目内，不污染 vendor 目录）
+.sandbox-runtime/

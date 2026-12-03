@@ -24,6 +24,9 @@ ERROR_CODES = (
     "task_not_found",
     "task_not_running",
     "task_not_owner",
+    "sandbox_unavailable",
+    "sandbox_start_failed",
+    "sandbox_required",
 )
 
 ERROR_MESSAGES = {

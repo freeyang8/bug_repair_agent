@@ -13,10 +13,21 @@ import signal
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .config import ShellConfig
+from .sandbox import (
+    SandboxConfig,
+    SandboxPathError,
+    SandboxPolicy,
+    buildSandboxArgv,
+    probe,
+    resolveSrt,
+    volumeFileSystem,
+    writeCommandScript,
+    writeSettings,
+)
 
 WINDOWS_GIT_BASH = (
     r"C:\Program Files\Git\bin\bash.exe",
@@ -28,12 +39,25 @@ SECRET_NAME_HINTS = ("KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL")
 DEFAULT_TIMEOUT_S = 5.0
 
 
+class SandboxUnavailableError(RuntimeError):
+    """required 模式下没有可用沙箱：必须在启动前就拒绝，不能悄悄降级。"""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
 @dataclass
 class SpawnedProcess:
     proc: subprocess.Popen
     shell: str
     job: object | None = None
     job_error: str | None = None
+    sandbox_applied: bool = False
+    sandbox_reason: str | None = None
+    settings_path: str | None = None
+    script_path: str | None = None
+    argv: list[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------- 发现
@@ -136,23 +160,58 @@ def buildCommand(command: str, nonce: str, *, windows: bool | None = None) -> st
 # ---------------------------------------------------------------- 启动
 
 
-def _attachJob(proc: subprocess.Popen, name: str):
+def _attachJob(
+    proc: subprocess.Popen, name: str, *, max_memory_mb: int = 0, max_processes: int = 0
+):
+    """挂 Job：既做孤儿兜底，也做 SRT 没有的硬配额。配额设不上不假装设上了。"""
     import win32job
 
     job = win32job.CreateJobObject(None, name)
     info = win32job.QueryInformationJobObject(job, win32job.JobObjectExtendedLimitInformation)
-    info["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    basic = info.setdefault("BasicLimitInformation", {})
+    flags = int(basic.get("LimitFlags", 0)) | win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if max_processes and max_processes > 0:
+        flags |= win32job.JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+        basic["ActiveProcessLimit"] = int(max_processes)
+    if max_memory_mb and max_memory_mb > 0:
+        extended = info.get("ExtendedLimitInformation")
+        if isinstance(extended, dict):
+            flags |= win32job.JOB_OBJECT_LIMIT_JOB_MEMORY
+            extended["JobMemoryLimit"] = int(max_memory_mb) * 1024 * 1024
+    basic["LimitFlags"] = flags
     win32job.SetInformationJobObject(job, win32job.JobObjectExtendedLimitInformation, info)
     win32job.AssignProcessToJobObject(job, int(proc._handle))
     return job
 
 
-def spawn(command: str, cwd: str | os.PathLike, config: ShellConfig, nonce: str) -> SpawnedProcess:
+def spawn(
+    command: str,
+    cwd: str | os.PathLike,
+    config: ShellConfig,
+    nonce: str,
+    *,
+    sandbox: SandboxPolicy | None = None,
+    sandbox_config: SandboxConfig | None = None,
+    settings_dir: str | os.PathLike | None = None,
+    session_id: str = "adhoc",
+) -> SpawnedProcess:
+    """启动一条命令；给了 sandbox 策略且模式不是 off 时，用 srt 包裹。"""
     shell = discoverShell(config)
     if shell is None:
         raise FileNotFoundError("no usable shell found (set BUG_REPAIR_AGENT_SHELL)")
 
     wrapped = buildCommand(command, nonce)
+    argv = [shell, "-c", wrapped]
+    spawned_extra: dict = {}
+
+    mode = sandbox_config.mode if sandbox_config is not None else "off"
+    if sandbox is not None and mode != "off":
+        reason = _prepareSandbox(
+            sandbox, sandbox_config, shell, wrapped, nonce, settings_dir, session_id, argv, spawned_extra, mode
+        )
+        if reason:
+            spawned_extra["sandbox_reason"] = reason
+
     kwargs: dict = {
         "cwd": str(cwd),
         "env": scrubEnv(),
@@ -165,19 +224,100 @@ def spawn(command: str, cwd: str | os.PathLike, config: ShellConfig, nonce: str)
     else:
         kwargs["start_new_session"] = True
 
-    proc = subprocess.Popen([shell, "-c", wrapped], **kwargs)
-    spawned = SpawnedProcess(proc=proc, shell=shell)
+    proc = subprocess.Popen(argv, **kwargs)
+    spawned = SpawnedProcess(proc=proc, shell=shell, argv=list(argv), **spawned_extra)
 
     if os.name == "nt":
         # 必须紧跟 Popen：迟到的 attach 收编不到已经 spawn 的孙进程
         try:
-            spawned.job = _attachJob(proc, f"bra-shell-{nonce}")
+            spawned.job = _attachJob(
+                proc,
+                f"bra-shell-{nonce}",
+                max_memory_mb=getattr(sandbox_config, "max_memory_mb", 0),
+                max_processes=getattr(sandbox_config, "max_processes", 0),
+            )
         except Exception as exc:  # noqa: BLE001 - 失败要如实上报，不假装有保护
             spawned.job_error = f"{type(exc).__name__}: {exc}"
     return spawned
 
 
-# ---------------------------------------------------------------- 终止
+def _prepareSandbox(
+    sandbox: SandboxPolicy,
+    sandbox_config: SandboxConfig,
+    shell: str,
+    wrapped: str,
+    nonce: str,
+    settings_dir,
+    session_id: str,
+    argv: list[str],
+    extra: dict,
+    mode: str,
+) -> str | None:
+    """把 argv 改成 srt 包裹形态；返回降级原因（None 表示已包裹）。"""
+    info = probe(sandbox_config)
+    if not info.get("available"):
+        reason = str(info.get("reason") or "unavailable")
+        if mode == "required":
+            raise SandboxUnavailableError(reason)
+        return reason
+
+    prefix, resolve_reason = resolveSrt(sandbox_config)
+    if prefix is None:
+        if mode == "required":
+            raise SandboxUnavailableError(resolve_reason or "srt_not_installed")
+        return resolve_reason or "srt_not_installed"
+
+    if not sandbox.scratch_dir:
+        if mode == "required":
+            raise SandboxUnavailableError("no_scratch_dir")
+        return "no_scratch_dir"
+
+    sandbox_shell = shell
+    if " " in shell:
+        # Program Files 这类路径必须换成 8.3 短名，否则 cmd 会在空格处切开
+        sandbox_shell = windowsShortPath(shell) or shell
+
+    try:
+        script = writeCommandScript(wrapped, sandbox.scratch_dir, nonce)
+        settings = writeSettings(sandbox, settings_dir or _defaultSandboxHome(), session_id, nonce)
+        wrapped_argv = buildSandboxArgv(prefix, settings, sandbox_shell, script)
+    except SandboxPathError as exc:
+        if mode == "required":
+            raise SandboxUnavailableError(exc.reason) from exc
+        return exc.reason
+    except Exception as exc:  # noqa: BLE001
+        if mode == "required":
+            raise SandboxUnavailableError(f"{type(exc).__name__}") from exc
+        return f"{type(exc).__name__}"
+
+    argv[:] = wrapped_argv
+    extra.update(
+        {
+            "sandbox_applied": True,
+            "settings_path": str(settings),
+            "script_path": str(script),
+        }
+    )
+    return None
+
+
+def windowsShortPath(path: str) -> str | None:
+    """8.3 短路径：`C:////Program Files\\...` 在 cmd 命令行里会被空格撕开。"""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+
+        buffer = ctypes.create_unicode_buffer(260)
+        length = ctypes.windll.kernel32.GetShortPathNameW(str(path), buffer, 260)
+        return buffer.value if length else None
+    except Exception:
+        return None
+
+
+def _defaultSandboxHome() -> Path:
+    raw = (os.environ.get("BUG_REPAIR_AGENT_HOME") or "").strip()
+    return Path(raw).expanduser() if raw else Path.home() / ".bug_repair_agent"
 
 
 def pidAlive(pid: int | None) -> bool:
@@ -273,9 +413,12 @@ def _treeKillMethod(spawned: SpawnedProcess) -> str:
     return "taskkill" if os.name == "nt" else "killpg"
 
 
-def capabilities(config: ShellConfig | None = None) -> dict:
-    """诚实的能力报告：没有沙箱、没有配额；孤儿保护取决于 Job 是否挂上。"""
+def capabilities(
+    config: ShellConfig | None = None, sandbox_config: SandboxConfig | None = None, cwd: str | None = None
+) -> dict:
+    """诚实的能力报告：沙箱只包 Bash 子进程；配额来自 Job，不是 SRT。"""
     config = config or ShellConfig()
+    scfg = sandbox_config or SandboxConfig.fromEnv()
     shell = None
     version = None
     try:
@@ -283,18 +426,51 @@ def capabilities(config: ShellConfig | None = None) -> dict:
         version = shellVersion(shell) if shell else None
     except Exception:
         shell = None
+
+    sandbox: dict = {
+        "mode": scfg.mode,
+        "available": False,
+        "mechanism": "srt-win" if os.name == "nt" else "srt",
+        "version": None,
+        "egressFence": False,
+        "reason": None,
+        "node": scfg.node,
+        "entry": scfg.entry,
+        "filesystem": volumeFileSystem(cwd or os.getcwd()),
+        "quotas": {
+            "memoryMb": scfg.max_memory_mb,
+            "maxProcesses": scfg.max_processes,
+            "coversSandboxTree": os.name == "nt",
+        },
+    }
+    if scfg.mode != "off":
+        try:
+            info = probe(scfg)
+            sandbox.update(
+                {
+                    "available": bool(info.get("available")),
+                    "version": info.get("version"),
+                    "egressFence": bool(info.get("egressFence")),
+                    "reason": info.get("reason"),
+                }
+            )
+        except Exception as exc:  # noqa: BLE001
+            sandbox["reason"] = f"{type(exc).__name__}"
+
     return {
         "platform": sys.platform,
         "shell": shell,
         "shellVersion": version,
         "treeKill": "job" if os.name == "nt" else "killpg",
         "orphanProtection": os.name == "nt",
-        "sandbox": False,
-        "quotas": False,
-        "network": "unrestricted",
+        "sandbox": sandbox,
+        "quotas": sandbox["quotas"],
+        "network": "sandboxed-allowlist" if sandbox["available"] else "unrestricted",
         "notes": (
-            "命令以当前用户身份执行，没有 OS 沙箱、没有 CPU/内存配额；"
-            "应用层的分类、规则、审批与审计是唯一防线。"
-            "Windows 用 Job Object 兜底孤儿进程（attach 失败时退化为 taskkill，不保证清干净）。"
+            "沙箱只包裹 Bash 拉起的子进程；agent 主进程与 Read/Write/Edit 不在沙箱内。"
+            "Windows 后端是 alpha（WFP 出口围栏 + 受限令牌 + NTFS ACL）："
+            "Schannel 类工具（curl.exe / Invoke-WebRequest / dotnet）无法在沙箱内完成 HTTPS；"
+            "读不跨会话隔离，写授权跨会话保留。"
+            "配额来自 Job Object，不是 SRT；没有 CPU 配额。"
         ),
     }

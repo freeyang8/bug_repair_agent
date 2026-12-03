@@ -8,7 +8,13 @@ from langchain_core.messages import AnyMessage, SystemMessage
 from langchain.chat_models import init_chat_model
 from langgraph.checkpoint.memory import InMemorySaver
 from dotenv import load_dotenv
-load_dotenv(override= True)
+
+# .env 可能不存在（CI）、也可能对当前身份不可读（沙箱以 srt-sandbox 身份跑测试时）。
+# 读不到不该让 import 崩掉：环境变量本来就允许由进程注入。
+try:
+    load_dotenv(override=True)
+except Exception:  # noqa: BLE001 - 拿不到 .env 时继续用进程环境
+    pass
 
 from tool_runtime import build_default_runtime
 
