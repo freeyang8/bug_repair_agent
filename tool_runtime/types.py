@@ -97,6 +97,7 @@ class PermissionResult:
     updated_input: dict | None = None
     reason: str | None = None
     rule: str | None = None
+    suggestions: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.behavior not in PERMISSION_BEHAVIORS:
@@ -119,12 +120,27 @@ class PermissionResult:
         return cls("allow", reason=reason, updated_input=updated_input)
 
     @classmethod
-    def ask(cls, message: str, *, reason=None) -> "PermissionResult":
-        return cls("ask", message=message, reason=reason)
+    def ask(
+        cls, message: str, *, reason=None, suggestions: Sequence[str] = ()
+    ) -> "PermissionResult":
+        return cls("ask", message=message, reason=reason, suggestions=tuple(suggestions))
 
     @classmethod
-    def deny(cls, message: str, *, reason=None, rule=None) -> "PermissionResult":
-        return cls("deny", message=message, reason=reason, rule=rule)
+    def deny(
+        cls,
+        message: str,
+        *,
+        reason=None,
+        rule=None,
+        suggestions: Sequence[str] = (),
+    ) -> "PermissionResult":
+        return cls(
+            "deny",
+            message=message,
+            reason=reason,
+            rule=rule,
+            suggestions=tuple(suggestions),
+        )
 
 
 @dataclass
