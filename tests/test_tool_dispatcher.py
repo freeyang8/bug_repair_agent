@@ -164,7 +164,8 @@ def test_ask_with_approval_rejected(tmp_path):
     )
     dispatch.approval = lambda use, permission, ctx: False
     result = dispatch.execute(_use(), _ctx(tmp_path))
-    assert result.error_code == "permission_denied"
+    # 审批通道拒绝 → approval_denied（permission_required 只表示"没有通道"）
+    assert result.error_code == "approval_denied"
 
 
 def test_pre_hook_deny(tmp_path):

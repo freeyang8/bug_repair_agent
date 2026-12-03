@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Sequence
 
-from agent_logging import currentContext, logForDebugging, recordTranscript
+from agent_logging import currentContext, logForDebugging, recordSessionEvent, recordTranscript
 from agent_logging.redact import redactDeep
 
 from .discovery import ToolDiscovery
@@ -27,6 +27,7 @@ from .lazy import load_schema, validate_against_schema
 from .permissions import PermissionManager
 from .registry import ToolRegistry
 from .results import ResultManager, ToolResultBlock, blocks_chars, blocks_to_text
+from .rule_store import suggestRule
 from .types import (
     PermissionResult,
     ToolContext,
@@ -181,15 +182,7 @@ class ToolDispatcher:
             payload = self._validate(definition, instance, payload, context, tool_use)
 
             permission = instance.check_permissions(payload, context, tool_use)
-            if permission is None:
-                permission = PermissionResult.allow()
-            if permission.needs_approval:
-                permission = self._ask(tool_use, permission, context)
-            if permission.denied:
-                raise PermissionDenied(
-                    permission.message or "Permission denied",
-                    details={"reason": permission.reason, "rule": permission.rule},
-                )
+            permission = self._authorize(tool_use, permission, context)
             if permission.updated_input:
                 payload = self._validate(
                     definition, instance, dict(permission.updated_input), context, tool_use
@@ -208,15 +201,7 @@ class ToolDispatcher:
                     definition, instance, dict(pre.updated_input), context, tool_use
                 )
                 permission = instance.check_permissions(payload, context, tool_use)
-                if permission is None:
-                    permission = PermissionResult.allow()
-                if permission.needs_approval:
-                    permission = self._ask(tool_use, permission, context)
-                if permission.denied:
-                    raise PermissionDenied(
-                        permission.message or "Permission denied",
-                        details={"reason": permission.reason},
-                    )
+                permission = self._authorize(tool_use, permission, context)
                 if permission.updated_input:
                     payload = self._validate(
                         definition, instance, dict(permission.updated_input), context, tool_use
@@ -293,6 +278,131 @@ class ToolDispatcher:
             if not (value is None and key not in required)
         }
 
+    def _authorize(
+        self, tool_use: ToolUse, permission: PermissionResult | None, context: ToolContext
+    ) -> PermissionResult:
+        """权限收口：ask 走审批通道并记事件；最终 deny 记事件并抛带建议的错误。"""
+        if permission is None:
+            permission = PermissionResult.allow()
+
+        asked = False
+        if permission.needs_approval:
+            asked = True
+            if not permission.suggestions:
+                try:
+                    permission.suggestions = suggestRule(tool_use.name, tool_use.input, context)
+                except Exception:  # noqa: BLE001 - 建议失败不能挡住审批
+                    pass
+            self._permissionEvent(context, "permission_requested", tool_use, "ask", permission)
+            started = time.perf_counter()
+            resolved = self._ask(tool_use, permission, context)
+            duration_ms = int((time.perf_counter() - started) * 1000)
+            self._permissionEvent(
+                context,
+                "permission_granted" if resolved.allowed else "permission_denied",
+                tool_use,
+                resolved.behavior,
+                resolved,
+                duration_ms=duration_ms,
+            )
+            permission = resolved
+
+        if permission.denied:
+            if not asked:
+                self._permissionEvent(context, "permission_denied", tool_use, "deny", permission)
+            raise self._permissionError(permission, tool_use, context)
+        return permission
+
+    @staticmethod
+    def _sourceForReason(reason: str | None) -> str:
+        value = str(reason or "")
+        if value in ("approved", "approved_always", "approval_denied", "approval_timeout",
+                     "approval_error", "approval_unavailable", "approval_cancelled", "rejected"):
+            return "broker"
+        if value in ("auto_classifier", "auto_unavailable"):
+            return "classifier"
+        if value in ("pre_tool_use_hook", "permission_request_hook",
+                     "permission_request_hook_failed"):
+            return "hook"
+        if value.endswith("_rule"):
+            return "rule"
+        if value in ("sensitive_path", "symlink", "outside_working_directory",
+                     "path_outside_roots", "cd_outside_roots"):
+            return "path"
+        return "mode"
+
+    def _permissionEvent(
+        self,
+        context: ToolContext,
+        event: str,
+        tool_use: ToolUse,
+        decision: str,
+        permission: PermissionResult,
+        *,
+        duration_ms: int | None = None,
+    ) -> None:
+        session_id = context.session_id or currentContext().session_id
+        if not session_id:
+            return
+        try:
+            summary = json.dumps(
+                redactDeep(dict(tool_use.input or {})), ensure_ascii=False, default=str
+            )[:500]
+        except Exception:  # noqa: BLE001
+            summary = ""
+        try:
+            recordSessionEvent(
+                str(session_id),
+                event,
+                tool_name=tool_use.name,
+                tool_use_id=tool_use.id,
+                decision=decision,
+                reason=permission.reason,
+                rule=permission.rule,
+                source=self._sourceForReason(permission.reason),
+                duration_ms=duration_ms,
+                input_summary=summary,
+            )
+        except Exception:  # noqa: BLE001 - 记录失败不能影响调用
+            pass
+
+    def _permissionError(
+        self, permission: PermissionResult, tool_use: ToolUse, context: ToolContext
+    ) -> PermissionDenied:
+        suggestions = tuple(permission.suggestions or ())
+        if not suggestions and permission.reason in (
+            "dont_ask",
+            "default_write",
+            "default_command",
+            "ask_rule",
+            "approval_denied",
+            "approval_timeout",
+        ):
+            try:
+                suggestions = suggestRule(tool_use.name, tool_use.input, context)
+            except Exception:  # noqa: BLE001
+                suggestions = ()
+
+        message = permission.message or "Permission denied"
+        if suggestions:
+            message = f"{message} To allow this, add the rule: {suggestions[0]}"
+
+        code = "permission_denied"
+        if permission.reason == "approval_timeout":
+            code = "approval_timeout"
+        elif permission.reason in ("approval_denied", "approval_cancelled", "rejected"):
+            code = "approval_denied"
+        return PermissionDenied(
+            message,
+            code=code,
+            details={
+                "reason": permission.reason,
+                "rule": permission.rule,
+                "source": self._sourceForReason(permission.reason),
+                "suggestions": list(suggestions),
+            },
+        )
+
     def _ask(
         self, tool_use: ToolUse, permission: PermissionResult, context: ToolContext
     ) -> PermissionResult:
@@ -310,7 +420,9 @@ class ToolDispatcher:
             return decision
         if decision is True:
             return PermissionResult.allow(reason="approved")
-        return PermissionResult.deny(permission.message or "Permission denied", reason="rejected")
+        return PermissionResult.deny(
+            permission.message or "Permission denied", reason="approval_denied"
+        )
 
     def _record(
         self,

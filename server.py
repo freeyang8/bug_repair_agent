@@ -25,6 +25,7 @@ import token_management as tm
 import workspace
 from agent_loop import SYSTEM_PROMPT, TOOLS, TOOL_RUNTIME, app as agent, llm as agent_llm  # 导入即完成 load_dotenv + 编译图，仅一次
 from tool_runtime import PERMISSION_MODES
+from tool_runtime.approval import ApprovalBroker, ApprovalError
 from tool_runtime.rule_store import RULE_SOURCES, RuleFileError, RuleStore, cliRulesFromEnv
 
 MODEL_NAME = "deepseek:deepseek-flash"  # 与 agent_loop.py 的 init_chat_model 参数保持一致
@@ -34,6 +35,8 @@ WEB_DIR = Path(__file__).resolve().parent / "web"
 WORKSPACE: workspace.WorkspaceManager | None = None
 # 五层权限规则：user / project / local / cli / session
 RULE_STORE: RuleStore | None = None
+# 审批通道：ask 的唯一去处；超时即拒绝
+APPROVALS: ApprovalBroker | None = None
 
 
 def _workspace_prompt() -> str:
@@ -48,7 +51,7 @@ def _workspace_prompt() -> str:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     """进程启动挂 Sink，退出时把三层日志尽量完整落盘。"""
-    global WORKSPACE, RULE_STORE
+    global WORKSPACE, RULE_STORE, APPROVALS
     agent_logging.startup(model=MODEL_NAME)
     WORKSPACE = workspace.WorkspaceManager(**workspace.defaultsFromEnv(WEB_DIR.parent))
     TOOL_RUNTIME.workspace_manager = WORKSPACE
@@ -56,6 +59,11 @@ async def lifespan(_: FastAPI):
     RULE_STORE = RuleStore(manager=TOOL_RUNTIME.permissions, cli_rules=cliRulesFromEnv())
     TOOL_RUNTIME.rule_store = RULE_STORE
     RULE_STORE.reload()
+    APPROVALS = ApprovalBroker(
+        store=RULE_STORE,
+        timeout_ms=int(os.environ.get("APPROVAL_TIMEOUT_MS") or 300_000),
+    )
+    TOOL_RUNTIME.dispatcher.approval = APPROVALS.decide_request
     _install_workspace_prompt()
     # Token 统计：注册上下文来源与精确计数通道（本地估算零成本，精确计数按需触发）
     tm.configureTokenManagement(
@@ -86,12 +94,14 @@ async def lifespan(_: FastAPI):
         agent_logging.shutdownFlush()
         TOOL_RUNTIME.workspace_manager = None
         TOOL_RUNTIME.rule_store = None
+        TOOL_RUNTIME.dispatcher.approval = None
         from agent_loop import setShellNotificationProvider, setWorkspacePromptProvider
 
         setWorkspacePromptProvider(None)
         setShellNotificationProvider(None)
         WORKSPACE = None
         RULE_STORE = None
+        APPROVALS = None
 
 
 def _shell_notifications() -> list[dict]:
@@ -312,6 +322,8 @@ def reset(session_id: str):
             WORKSPACE.reset(session_id)  # 工作空间回到启动默认值，并落一条审计
         if RULE_STORE is not None:
             RULE_STORE.clearSession(session_id)  # session 层规则随会话一起清掉
+        if APPROVALS is not None:
+            APPROVALS.clear_session(session_id)  # 挂起的审批随会话一起取消
         shell = getattr(TOOL_RUNTIME, "shell", None)
         if shell is not None:
             shell.sweep(session_id)  # 该会话的后台任务随会话一起清掉
@@ -444,6 +456,49 @@ def list_sessions():
                 items.append(summary)
     items.sort(key=lambda item: item["updated_at"], reverse=True)
     return {"sessions": items}
+
+
+# ========== 审批通道 ==========
+class ApprovalDecisionRequest(BaseModel):
+    decision: str = Field(min_length=1)
+
+
+_APPROVAL_HTTP = {
+    "approval_not_found": 404,
+    "approval_already_decided": 409,
+    "approval_expired": 409,
+    "invalid_decision": 400,
+    "approval_not_allowed": 400,
+}
+
+
+def _approval_broker() -> ApprovalBroker:
+    if APPROVALS is None:
+        raise HTTPException(
+            status_code=503,
+            detail={"error_code": "approval_unavailable", "message": "审批通道未初始化"},
+        )
+    return APPROVALS
+
+
+@api.get("/approvals/{session_id}/pending")
+def approvals_pending(session_id: str):
+    """挂起的审批。前端在 /chat 未返回期间轮询这个接口。
+
+    刻意不拿 `_locks[session_id]`：/chat 正持有它，拿锁即死锁。
+    """
+    return {"session_id": session_id, "approvals": _approval_broker().pending(session_id)}
+
+
+@api.post("/approvals/{session_id}/{approval_id}/decide")
+def approvals_decide(session_id: str, approval_id: str, req: ApprovalDecisionRequest):
+    try:
+        return _approval_broker().decide(session_id, approval_id, req.decision)
+    except ApprovalError as error:
+        raise HTTPException(
+            status_code=_APPROVAL_HTTP.get(error.code, 400),
+            detail={"error_code": error.code, "message": error.message},
+        )
 
 
 # ========== 工作空间 ==========
