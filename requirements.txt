@@ -14,3 +14,5 @@ anthropic==2.14.0
 requests==2.34.2
 pypdf==7.2.0
 charset-normalizer==3.5.2
+# Shell Runtime 的进程树终止（Job Object）需要，仅 Windows
+pywin32==312; sys_platform == "win32"

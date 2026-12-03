@@ -33,6 +33,7 @@ SYSTEM_PROMPT = "你是一个智能助手，会思考、调用工具、可观察
 
 # Workspace 段落每次模型调用现取：不写进消息历史，压缩也压不掉，模型无法自行扩大范围
 _workspace_prompt_provider = None
+_shell_notification_provider = None
 
 
 def setWorkspacePromptProvider(provider) -> None:
@@ -41,14 +42,44 @@ def setWorkspacePromptProvider(provider) -> None:
     _workspace_prompt_provider = provider
 
 
-def buildSystemPrompt() -> str:
-    if _workspace_prompt_provider is None:
-        return SYSTEM_PROMPT
+def setShellNotificationProvider(provider) -> None:
+    """注册"自上次取走以来完成的后台任务"提供者；取走即清空。"""
+    global _shell_notification_provider
+    _shell_notification_provider = provider
+
+
+def _notificationBlock() -> str:
+    if _shell_notification_provider is None:
+        return ""
     try:
-        block = str(_workspace_prompt_provider() or "").strip()
-    except Exception:  # noqa: BLE001 - 取不到工作空间信息不能影响对话
-        return SYSTEM_PROMPT
-    return f"{SYSTEM_PROMPT}\n\n{block}" if block else SYSTEM_PROMPT
+        notes = list(_shell_notification_provider() or [])
+    except Exception:  # noqa: BLE001 - 通知失败不能影响对话
+        return ""
+    if not notes:
+        return ""
+    lines = ["## 后台任务已完成"]
+    for note in notes:
+        lines.append(
+            f"- {note.get('task_id')} `{note.get('command', '')[:80]}` "
+            f"exit={note.get('exit_code')} {note.get('duration_ms', 0)}ms"
+        )
+    lines.append("用 TaskOutput 读取输出。")
+    return "\n".join(lines)
+
+
+def buildSystemPrompt() -> str:
+    parts = [SYSTEM_PROMPT]
+    if _workspace_prompt_provider is not None:
+        try:
+            block = str(_workspace_prompt_provider() or "").strip()
+        except Exception:  # noqa: BLE001 - 取不到工作空间信息不能影响对话
+            block = ""
+        if block:
+            parts.append(block)
+    notes = _notificationBlock()
+    if notes:
+        parts.append(notes)
+    return "\n\n".join(parts)
 
 
 def thought_node(state: AgentState) -> dict:

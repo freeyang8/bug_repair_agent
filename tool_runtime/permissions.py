@@ -30,6 +30,7 @@ from workspace.paths import canonical_path
 from .errors import PermissionDenied
 from .paths import (
     escapes_working_directory,
+    expand_path,
     is_leaf_symlink,
     normalize_for_match,
     relative_to_roots,
@@ -400,6 +401,168 @@ class PermissionManager:
 
     def roots_summary(self, context: ToolContext) -> list[str]:
         return [str(root) for root in context.roots()]
+
+    # ---------------------------------------------------------- 命令权限（Bash）
+
+    def check_command(
+        self,
+        name: str,
+        aliases: Sequence[str],
+        command: str,
+        context: ToolContext,
+    ) -> PermissionResult:
+        """命令的授权判定：规则匹配命令串，路径参数仍走敏感/边界检查。
+
+        顺序：deny 规则（整条）→ 敏感路径参数 → plan 模式 → ask 规则（整条）→
+        allow 规则（只匹配首个控制运算符前的片段，且剩余必须只读）→ bypass →
+        只读放行 → ask。
+        """
+        from shell_runtime import classify
+
+        analysis = classify(command, context.cwd)
+        roots = context.roots()
+        decision_reason = analysis.reason
+
+        def finish(result: PermissionResult) -> PermissionResult:
+            if result.needs_approval and context.permission_mode == "dontAsk":
+                result = PermissionResult.deny(
+                    f"Command is not pre-approved and permission mode is dontAsk: {analysis.head}",
+                    reason="dont_ask",
+                )
+            self._auditCommand(result, context, name, analysis)
+            return result
+
+        rule = self._match_command_rule("deny", name, aliases, analysis.command)
+        if rule is not None:
+            return finish(
+                PermissionResult.deny(
+                    f"Command has been denied by rule: {rule.pattern}", rule=str(rule), reason="deny_rule"
+                )
+            )
+
+        for raw in analysis.paths:
+            target = expand_path(raw, context.cwd)
+            if self.is_sensitive(target):
+                return finish(
+                    PermissionResult.deny(
+                        f"Command accesses a sensitive path: {raw}", reason="sensitive_path"
+                    )
+                )
+
+        outside_paths: list[str] = []
+        for raw in analysis.paths:
+            target = expand_path(raw, context.cwd)
+            if escapes_working_directory(target, roots):
+                outside_paths.append(raw)
+        if outside_paths:
+            if self._read_blocked(context):
+                return finish(
+                    PermissionResult.deny(
+                        f"Command accesses paths outside the working directories: {outside_paths[0]} "
+                        f"{READ_HINT}",
+                        reason="outside_working_directory",
+                    )
+                )
+            decision_reason = "path_outside_roots"
+
+        cd_outside = False
+        for target in analysis.cds:
+            resolved = expand_path(target, context.cwd)
+            if escapes_working_directory(resolved, roots):
+                cd_outside = True
+                decision_reason = "cd_outside_roots"
+                break
+
+        if context.is_plan_mode and not analysis.read_only:
+            return finish(
+                PermissionResult.deny(
+                    f"Plan mode does not allow running commands: {analysis.head}", reason="plan_mode"
+                )
+            )
+
+        ask_rule = self._match_command_rule("ask", name, aliases, analysis.command)
+        if ask_rule is not None:
+            return finish(
+                PermissionResult.ask(
+                    f"Running this command requires approval: {analysis.head}", reason="ask_rule"
+                )
+            )
+
+        allow_rule = self._match_command_rule("allow", name, aliases, analysis.head)
+        if allow_rule is not None and analysis.forbidden is None:
+            tail = analysis.segments[1:]
+            if all(classify(item, context.cwd).read_only for item in tail):
+                return finish(PermissionResult.allow(reason="allow_rule"))
+
+        if context.permission_mode == "bypassPermissions":
+            return finish(PermissionResult.allow(reason="bypass"))
+
+        if analysis.read_only and not outside_paths and not cd_outside:
+            return finish(PermissionResult.allow(reason="read_only"))
+
+        if outside_paths or cd_outside:
+            return finish(
+                PermissionResult.ask(
+                    f"Command reaches outside the working directories ({decision_reason}): "
+                    f"{analysis.head} {WRITE_HINT}",
+                    reason=decision_reason,
+                )
+            )
+
+        return finish(
+            PermissionResult.ask(
+                f"Running this command requires approval: {analysis.head} ({decision_reason})",
+                reason="default_command",
+            )
+        )
+
+    def _match_command_rule(
+        self, behavior: str, name: str, aliases: Sequence[str], subject: str
+    ) -> PermissionRule | None:
+        for rule in self.rules:
+            if rule.behavior != behavior:
+                continue
+            if not rule.matches_tool(name, aliases):
+                continue
+            pattern = (rule.pattern or "*").strip()
+            if pattern in ("", "*"):
+                return rule
+            candidate = subject
+            if os.name == "nt":
+                pattern = pattern.lower()
+                candidate = candidate.lower()
+            if fnmatch.fnmatch(candidate, pattern):
+                return rule
+        return None
+
+    @staticmethod
+    def _auditCommand(result: PermissionResult, context: ToolContext, tool: str, analysis) -> None:
+        session_id = getattr(context, "session_id", None)
+        if not session_id:
+            return
+        decision = "allow" if result.allowed else ("deny" if result.denied else "ask")
+        try:
+            import json
+
+            recordWorkspaceAudit(
+                session_id,
+                "command_access_decided",
+                tool=tool,
+                requested_path=str(context.cwd),
+                canonical_path=str(context.cwd),
+                decision=decision,
+                reason=result.reason or result.behavior,
+                matched_rule=result.rule,
+                restricted=bool(getattr(context, "restricted", False)),
+                source="command",
+                detail=json.dumps(
+                    {"read_only": analysis.read_only, "forbidden": analysis.forbidden,
+                     "segments": len(analysis.segments)},
+                    ensure_ascii=False,
+                ),
+            )
+        except Exception:
+            pass
 
     # ---------------------------------------------------------- 内部
 

@@ -68,7 +68,7 @@ def test_write_then_read_full_chain(tmp_path):
     assert "hello" in str(tool_messages[1].content)
 
     assert result["messages"][-1].content == "done"
-    assert set(model.bound) == {"Read", "Write", "Edit"}
+    assert set(model.bound) == {"Read", "Write", "Edit", "Bash", "TaskOutput", "TaskStop"}
     assert [record.name for record in runtime.dispatcher.records] == ["Write", "Read"]
     # 第三次调用时模型已经看到两条工具结果
     assert [m.type for m in model.seen[-1]].count("tool") == 2
@@ -126,18 +126,18 @@ def test_permission_error_is_visible_to_model(tmp_path):
 def test_unknown_tool_is_reported(tmp_path):
     _, _, result = run_graph(
         tmp_path,
-        [_tool_call("c1", "Bash", {"command": "ls"}), AIMessage(content="ok")],
+        [_tool_call("c1", "Frobnicate", {"x": 1}), AIMessage(content="ok")],
     )
     tool_message = next(message for message in result["messages"] if message.type == "tool")
     content = str(tool_message.content)
     # 图里由 LangChain 先拦掉未注册工具；直接调 dispatcher 时返回 tool_not_found
-    assert "Bash" in content
+    assert "Frobnicate" in content
     assert "not a valid tool" in content or "No such tool available" in content
 
 
 def test_agent_loop_uses_runtime_tools():
     import agent_loop
 
-    assert [tool.name for tool in agent_loop.TOOLS] == ["Read", "Write", "Edit"]
-    assert agent_loop.TOOL_RUNTIME.registry.names() == ["Read", "Write", "Edit"]
-    assert agent_loop.TOOL_RUNTIME.describe()["exposed"] == ["Read", "Write", "Edit"]
+    assert [tool.name for tool in agent_loop.TOOLS] == ["Read", "Write", "Edit", "Bash", "TaskOutput", "TaskStop"]
+    assert agent_loop.TOOL_RUNTIME.registry.names() == ["Read", "Write", "Edit", "Bash", "TaskOutput", "TaskStop"]
+    assert agent_loop.TOOL_RUNTIME.describe()["exposed"] == ["Read", "Write", "Edit", "Bash", "TaskOutput", "TaskStop"]

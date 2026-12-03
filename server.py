@@ -68,19 +68,37 @@ async def lifespan(_: FastAPI):
     try:
         yield
     finally:
+        # 先清后台进程，再刷日志：避免 sweep 产生的日志落在 flush 之后
+        shell = getattr(TOOL_RUNTIME, "shell", None)
+        if shell is not None:
+            try:
+                shell.sweep()
+            except Exception as e:  # noqa: BLE001
+                agent_logging.logError(e, source="shell")
         agent_logging.shutdownFlush()
         TOOL_RUNTIME.workspace_manager = None
-        from agent_loop import setWorkspacePromptProvider
+        from agent_loop import setShellNotificationProvider, setWorkspacePromptProvider
 
         setWorkspacePromptProvider(None)
+        setShellNotificationProvider(None)
         WORKSPACE = None
 
 
+def _shell_notifications() -> list[dict]:
+    """后台任务完成通知：取走即清空（一次对话里只出现一次）。"""
+    shell = getattr(TOOL_RUNTIME, "shell", None)
+    session_id = agent_logging.currentContext().session_id
+    if shell is None or not session_id:
+        return []
+    return shell.notifications(str(session_id))
+
+
 def _install_workspace_prompt() -> None:
-    """把工作空间说明接到 agent_loop 的系统提示上（每次调用重新取值）。"""
-    from agent_loop import setWorkspacePromptProvider
+    """把工作空间说明与后台任务通知接到 agent_loop 的系统提示上（每次调用重新取值）。"""
+    from agent_loop import setShellNotificationProvider, setWorkspacePromptProvider
 
     setWorkspacePromptProvider(_workspace_prompt)
+    setShellNotificationProvider(_shell_notifications)
 
 
 
@@ -256,6 +274,9 @@ def reset(session_id: str):
         _restored.discard(session_id)
         if WORKSPACE is not None:
             WORKSPACE.reset(session_id)  # 工作空间回到启动默认值，并落一条审计
+        shell = getattr(TOOL_RUNTIME, "shell", None)
+        if shell is not None:
+            shell.sweep(session_id)  # 该会话的后台任务随会话一起清掉
     # Transcript 是 append-only 的长期事实记录，不随会话重置删除，只追加一条事件
     agent_logging.recordSessionEvent(session_id, "reset")
     # 成本账本是计费审计数据，与 Transcript 一样长期保留：这里不删 <home>/cost/<sid>.json
@@ -446,8 +467,10 @@ def _workspace_payload(session_id: str) -> dict:
 def workspace_capabilities():
     """平台能力说明：不虚构 OS Sandbox。"""
     caps = workspace.sandboxCapabilities()
+    shell = getattr(TOOL_RUNTIME, "shell", None)
     return {
         "sandbox": caps.to_dict(),
+        "shell": shell.capabilities() if shell is not None else {"enabled": False},
         "permission_modes": list(PERMISSION_MODES),
         "trust_statuses": list(workspace.TRUST_STATUSES),
         "sensitive_patterns": list(workspace.DEFAULT_SENSITIVE_PATTERNS),

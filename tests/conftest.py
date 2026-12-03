@@ -95,6 +95,25 @@ def _isolated_workspace(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolated_shell_runtime(monkeypatch):
+    """Shell Runtime：清空开关与任务注册表，避免跨用例泄漏后台进程。"""
+    for k in (
+        "BUG_REPAIR_AGENT_SHELL",
+        "BUG_REPAIR_AGENT_SHELL_ENABLED",
+        "BUG_REPAIR_AGENT_SHELL_DEFAULT_TIMEOUT_MS",
+        "BUG_REPAIR_AGENT_SHELL_MAX_TIMEOUT_MS",
+        "BUG_REPAIR_AGENT_SHELL_AUTO_BACKGROUND_TIMEOUT_MS",
+        "BUG_REPAIR_AGENT_SHELL_OUTPUT_MAX_CHARS",
+    ):
+        monkeypatch.delenv(k, raising=False)
+    import shell_runtime
+
+    shell_runtime.resetForTests()
+    yield
+    shell_runtime.resetForTests()
+
+
+@pytest.fixture(autouse=True)
 def _isolated_tool_runtime():
     """工具运行时的进程级状态（读状态/锁/历史/暂存/钩子）逐测试复位。"""
     import tool_runtime
