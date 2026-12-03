@@ -109,7 +109,7 @@
           </span>
           <button class="meta-item meta-btn" id="modeBtn">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"></circle><path d="M12 3.5v2.2M12 18.3v2.2M4.6 12h2.2M17.2 12h2.2M6.8 6.8l1.6 1.6M15.6 15.6l1.6 1.6M17.2 6.8l-1.6 1.6M8.4 15.6l-1.6 1.6"></path></svg>
-            <span>标准模式</span>
+            <span class="mode-label">标准模式</span>
             <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="m6 9 6 6 6-6"></path></svg>
           </button>
         </div>
@@ -120,16 +120,17 @@
       </div>
 
       <div class="composer-wrap">
+        <div class="approvals" id="approvals" hidden></div>
         <form class="composer" id="composer">
           <textarea id="input" rows="1" placeholder="描述你想要修复的问题，/ 调用指令，@ 文件或对话"></textarea>
           <div class="composer-bar">
             <button type="button" class="plus-btn" title="添加内容">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"></path></svg>
             </button>
-            <span class="mode-chip">
+            <button type="button" class="mode-chip" id="modeChip" title="切换权限模式">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5l2.3 5.4 5.4 2.3-5.4 2.3L12 18.9l-2.3-5.4L4.3 11.2l5.4-2.3Z"></path></svg>
-              工作区内修改
-            </span>
+              <span class="mode-label">工作区内修改</span>
+            </button>
             <span class="spacer"></span>
             <button type="button" class="model-chip" id="modelChip">
               <span>DeepSeek-V4.1-Flash</span>

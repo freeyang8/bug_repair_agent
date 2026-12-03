@@ -38,6 +38,24 @@
   const METHOD_LABELS = { exact_count: '精确', api_usage: '锚点', local_estimate: '估算', config: '配置' };
   const VISIBLE_ALWAYS = ['messages', 'autocompact_buffer', 'compact_buffer', 'free_space'];
 
+  const MODE_ORDER = ['default', 'acceptEdits', 'plan', 'dontAsk', 'auto', 'bypassPermissions'];
+  const MODE_LABELS = {
+    default: '标准模式',
+    acceptEdits: '工作区内修改',
+    plan: '计划模式',
+    dontAsk: '不询问',
+    auto: '自动判定',
+    bypassPermissions: '跳过权限',
+  };
+  const MODE_HINTS = {
+    default: '每次写入与命令都需要批准',
+    acceptEdits: '工作目录内的编辑自动通过',
+    plan: '只读：拒绝一切修改',
+    dontAsk: '未预批准的调用直接拒绝',
+    auto: '分类器判定；不可用时拒绝',
+    bypassPermissions: '不推荐，需启动开关',
+  };
+
   const state = {
     sessionId: null,
     sessions: [],
@@ -45,6 +63,9 @@
     usage: null,
     cost: null,
     workspace: null,
+    capabilities: null,
+    approvals: [],
+    pollTimer: null,
     sending: false,
     counting: false,
     expanded: false,
@@ -115,8 +136,16 @@
     });
     if (!res.ok) {
       let detail = '';
-      try { detail = await res.text(); } catch (_) { /* ignore */ }
-      throw new Error(`HTTP ${res.status}${detail ? ' · ' + detail.slice(0, 240) : ''}`);
+      try {
+        const data = await res.json();
+        const info = data && data.detail;
+        detail = typeof info === 'string'
+          ? info
+          : (info && (info.message || info.error_code)) || '';
+      } catch (_) {
+        try { detail = (await res.text()).slice(0, 240); } catch (__) { /* ignore */ }
+      }
+      throw new Error(`HTTP ${res.status}${detail ? ' · ' + detail : ''}`);
     }
     return res.json();
   }
@@ -395,9 +424,158 @@
     if (!state.sessionId) return;
     try {
       state.workspace = await api(`/workspace/${encodeURIComponent(state.sessionId)}`);
+      updateModeLabels();
       if (state.panelOpen) renderPanel();
     } catch (err) {
       console.warn('load workspace failed', err);
+    }
+  }
+
+  async function loadCapabilities() {
+    try {
+      state.capabilities = await api('/workspace/capabilities');
+    } catch (err) {
+      console.warn('load capabilities failed', err);
+    }
+  }
+
+  /* ---------------------------------------------------------------- 审批卡片 */
+
+  function approvalCard(item) {
+    const suggestions = item.suggestions || [];
+    const canAlways = suggestions.length > 0;
+    const rule = canAlways
+      ? `<div class="approval-rule">总是允许将写入规则 <code>${escapeHtml(suggestions[0])}</code>（仅本会话）</div>`
+      : '<div class="approval-rule">该请求无法生成安全规则，"总是允许"不可用</div>';
+    return `<div class="approval" data-id="${escapeHtml(item.id)}">
+      <div class="approval-head">
+        <span class="approval-badge">需要授权</span>
+        <b>${escapeHtml(item.tool_name)}</b>
+        <span class="approval-reason">${escapeHtml(item.reason || '')}</span>
+      </div>
+      <div class="approval-msg">${escapeHtml(item.message || '')}</div>
+      <pre class="approval-input">${escapeHtml(item.input_summary || '')}</pre>
+      ${rule}
+      <div class="approval-actions">
+        <button type="button" class="pbtn primary" data-decision="allow_once">允许一次</button>
+        <button type="button" class="pbtn" data-decision="allow_always" ${canAlways ? '' : 'disabled'}>总是允许</button>
+        <button type="button" class="pbtn" data-decision="deny_once">拒绝</button>
+        <button type="button" class="pbtn danger" data-decision="deny_always">总是拒绝</button>
+      </div>
+    </div>`;
+  }
+
+  function renderApprovals() {
+    const host = $('approvals');
+    if (!host) return;
+    const items = state.approvals || [];
+    host.hidden = items.length === 0;
+    host.innerHTML = items.map(approvalCard).join('');
+  }
+
+  async function pollApprovals() {
+    if (!state.sessionId) return;
+    try {
+      const data = await api(`/approvals/${encodeURIComponent(state.sessionId)}/pending`);
+      state.approvals = data.approvals || [];
+      renderApprovals();
+    } catch (err) {
+      // 审批通道不可用时不影响对话本身
+    }
+  }
+
+  function startApprovalPolling() {
+    stopApprovalPolling();
+    pollApprovals();
+    state.pollTimer = setInterval(pollApprovals, 800);
+  }
+
+  function stopApprovalPolling() {
+    if (state.pollTimer) clearInterval(state.pollTimer);
+    state.pollTimer = null;
+    state.approvals = [];
+    renderApprovals();
+  }
+
+  async function decideApproval(id, decision) {
+    if (!state.sessionId) return;
+    try {
+      await api(
+        `/approvals/${encodeURIComponent(state.sessionId)}/${encodeURIComponent(id)}/decide`,
+        { method: 'POST', body: JSON.stringify({ decision }) },
+      );
+      state.approvals = state.approvals.filter((item) => item.id !== id);
+      renderApprovals();
+      toast(decision.startsWith('allow') ? '已允许' : '已拒绝');
+    } catch (err) {
+      toast(`裁决失败：${err.message}`);
+      pollApprovals();
+    }
+  }
+
+  /* ---------------------------------------------------------------- 权限模式 */
+
+  function updateModeLabels() {
+    const mode = (state.workspace && state.workspace.permissions && state.workspace.permissions.mode) || 'acceptEdits';
+    const label = MODE_LABELS[mode] || mode;
+    document.querySelectorAll('.mode-label').forEach((node) => { node.textContent = label; });
+  }
+
+  function closeModeMenu() {
+    const menu = $('modeMenu');
+    if (menu) menu.remove();
+  }
+
+  function openModeMenu(anchor) {
+    closeModeMenu();
+    const menu = document.createElement('div');
+    menu.className = 'mode-menu';
+    menu.id = 'modeMenu';
+    const current = (state.workspace && state.workspace.permissions && state.workspace.permissions.mode) || 'acceptEdits';
+    const bypassAllowed = !!(state.capabilities && state.capabilities.bypass_allowed);
+
+    MODE_ORDER.forEach((mode) => {
+      const locked = mode === 'bypassPermissions' && !bypassAllowed;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'mode-item' + (mode === current ? ' is-active' : '');
+      btn.disabled = locked;
+      const name = document.createElement('span');
+      name.textContent = MODE_LABELS[mode];
+      const hint = document.createElement('small');
+      hint.textContent = locked
+        ? '需用 --dangerously-skip-permissions 启动'
+        : MODE_HINTS[mode];
+      btn.append(name, hint);
+      btn.addEventListener('click', () => {
+        closeModeMenu();
+        setMode(mode);
+      });
+      menu.appendChild(btn);
+    });
+
+    document.body.appendChild(menu);
+    const rect = anchor.getBoundingClientRect();
+    const width = 280;
+    menu.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))}px`;
+    menu.style.top = `${Math.min(rect.bottom + 6, window.innerHeight - menu.offsetHeight - 8)}px`;
+  }
+
+  async function setMode(mode) {
+    if (!state.sessionId) return;
+    const current = state.workspace && state.workspace.permissions && state.workspace.permissions.mode;
+    if (mode === current) return;
+    try {
+      state.workspace = await api(
+        `/workspace/${encodeURIComponent(state.sessionId)}/permissions`,
+        { method: 'POST', body: JSON.stringify({ mode }) },
+      );
+      updateModeLabels();
+      if (state.panelOpen) renderPanel();
+      toast(`权限模式：${MODE_LABELS[mode] || mode}`);
+      refreshWorkspace();
+    } catch (err) {
+      toast(`切换模式失败：${err.message}`);
     }
   }
 
@@ -429,6 +607,10 @@
       .join('');
     const sandbox = ws.sandbox || {};
     const hint = additional.length ? '' : '<div class="note">工作目录外的路径需要先添加为工作目录。</div>';
+    const rules = ws.rules || {};
+    const ruleCounts = `user ${rules.user || 0} · project ${rules.project || 0} · local ${rules.local || 0} · cli ${rules.cli || 0} · session ${rules.session || 0}`;
+    const rulesPath = (state.capabilities && state.capabilities.user_rules_path)
+      || '~/.bug_repair_agent/permissions.json';
 
     return `<div class="panel-section">
       <h3>工作空间 <em>${ws.restricted ? 'restricted' : escapeHtml(ws.permissions.mode)}</em></h3>
@@ -445,6 +627,10 @@
       <div class="kv"><span>启动目录</span><b title="${escapeHtml(ws.original_cwd)}">${escapeHtml(shortPath(ws.original_cwd))}</b></div>
       <div class="kv"><span>项目信任</span><b>${TRUST_LABELS[ws.trust_status] || ws.trust_status}</b></div>
       <div class="kv"><span>系统沙箱</span><b>${sandbox.available ? '已启用' : '未启用（应用层防护）'}</b></div>
+      <div class="kv"><span>权限模式</span><b>${escapeHtml(MODE_LABELS[ws.permissions.mode] || ws.permissions.mode)}</b></div>
+      <div class="kv"><span>规则条数</span><b>${escapeHtml(ruleCounts)}</b></div>
+      <div class="note">规则只读展示（user / project / local / cli / session）。改规则请编辑
+        <code>${escapeHtml(rulesPath)}</code> 或项目 <code>.bug_repair_agent/settings.json</code>。</div>
     </div>`;
   }
 
@@ -604,6 +790,9 @@
     state.usage = null;
     state.cost = null;
     state.workspace = null;
+    state.approvals = [];
+    renderApprovals();
+    updateModeLabels();
     setPanel(false);
     renderMessages();
     setEmpty(true);
@@ -678,6 +867,7 @@
       renderMessages();
       scrollToBottom();
     } finally {
+      stopApprovalPolling();
       state.sending = false;
       updateSend();
       input.focus();
@@ -691,7 +881,23 @@
   $('openPanel').addEventListener('click', () => setPanel(true));
   $('closePanel').addEventListener('click', () => setPanel(false));
   $('modelChip').addEventListener('click', () => setPanel(true));
-  $('modeBtn').addEventListener('click', () => setPanel(true));
+  $('modeBtn').addEventListener('click', (event) => {
+    event.stopPropagation();
+    openModeMenu(event.currentTarget);
+  });
+  $('modeChip').addEventListener('click', (event) => {
+    event.stopPropagation();
+    openModeMenu(event.currentTarget);
+  });
+  document.addEventListener('click', (event) => {
+    if (!event.target.closest('#modeMenu')) closeModeMenu();
+  });
+  $('approvals').addEventListener('click', (event) => {
+    const btn = event.target.closest('[data-decision]');
+    const card = event.target.closest('.approval');
+    if (!btn || !card || btn.disabled) return;
+    decideApproval(card.dataset.id, btn.dataset.decision);
+  });
   ctxPill.addEventListener('click', () => setPanel(true));
 
   $('composer').addEventListener('submit', (event) => {
@@ -814,7 +1020,7 @@
   async function boot() {
     const params = new URLSearchParams(window.location.search);
     const initial = params.get('session');
-    await loadSessions();
+    await Promise.all([loadSessions(), loadCapabilities()]);
     if (initial) {
       state.sessionId = null;
       await selectSession(initial);

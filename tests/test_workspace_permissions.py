@@ -32,6 +32,22 @@ def test_restricted_blocks_read_and_write(paths):
     assert "/add-dir" in (write.message or "")
 
 
+def test_mode_change_event_is_recorded(paths):
+    from agent_logging import transcript
+
+    manager = workspace.WorkspaceManager(cwd=paths.root)
+    manager.update_permissions("mode-session", mode="plan")
+    events = [
+        entry["message"]
+        for entry in transcript.readTranscript("mode-session")
+        if entry.get("type") == "session_event"
+    ]
+    changed = [item for item in events if item["event"] == "permission_mode_changed"]
+    assert changed
+    assert changed[0]["from"] == "acceptEdits"
+    assert changed[0]["to"] == "plan"
+
+
 def test_block_reads_is_independent(paths):
     manager = PermissionManager()
     outside_file = paths.outside / "a.txt"
