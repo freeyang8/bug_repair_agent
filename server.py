@@ -24,7 +24,7 @@ import session_store
 import token_management as tm
 import workspace
 from agent_loop import SYSTEM_PROMPT, TOOLS, TOOL_RUNTIME, app as agent, llm as agent_llm  # 导入即完成 load_dotenv + 编译图，仅一次
-from tool_runtime import PERMISSION_MODES
+from tool_runtime import PERMISSION_MODES, configureAutoClassifier, getAutoClassifier
 from tool_runtime.approval import ApprovalBroker, ApprovalError
 from tool_runtime.rule_store import RULE_SOURCES, RuleFileError, RuleStore, cliRulesFromEnv
 
@@ -64,6 +64,8 @@ async def lifespan(_: FastAPI):
         timeout_ms=int(os.environ.get("APPROVAL_TIMEOUT_MS") or 300_000),
     )
     TOOL_RUNTIME.dispatcher.approval = APPROVALS.decide_request
+    # auto 模式：服务端有模型就默认开；不可用时 fail-closed（拒绝，不是放行）
+    configureAutoClassifier(llm=agent_llm)
     _install_workspace_prompt()
     # Token 统计：注册上下文来源与精确计数通道（本地估算零成本，精确计数按需触发）
     tm.configureTokenManagement(
@@ -102,6 +104,7 @@ async def lifespan(_: FastAPI):
         WORKSPACE = None
         RULE_STORE = None
         APPROVALS = None
+        configureAutoClassifier()
 
 
 def _shell_notifications() -> list[dict]:
@@ -324,6 +327,9 @@ def reset(session_id: str):
             RULE_STORE.clearSession(session_id)  # session 层规则随会话一起清掉
         if APPROVALS is not None:
             APPROVALS.clear_session(session_id)  # 挂起的审批随会话一起取消
+        classifier = getAutoClassifier()
+        if hasattr(classifier, "clearSession"):
+            classifier.clearSession(session_id)
         shell = getattr(TOOL_RUNTIME, "shell", None)
         if shell is not None:
             shell.sweep(session_id)  # 该会话的后台任务随会话一起清掉

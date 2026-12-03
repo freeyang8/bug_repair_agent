@@ -6,6 +6,15 @@ Read / Write / Edit 只负责各自的文件操作，服从同一套路径与权
 """
 from .agent_bridge import DispatcherTool, args_model_from_schema, build_runtime_tools
 from .approval import ApprovalBroker, ApprovalError, PendingApproval
+from .auto_classifier import (
+    AutoClassifier,
+    AutoClassifierError,
+    AutoVerdict,
+    ModelAutoClassifier,
+    NullAutoClassifier,
+    configureAutoClassifier,
+    getAutoClassifier,
+)
 from .builtin import (
     BASH_TOOL_ID,
     EDIT_TOOL_ID,
@@ -148,6 +157,14 @@ __all__ = [
     "ApprovalBroker",
     "ApprovalError",
     "PendingApproval",
+    # auto 模式
+    "AutoClassifier",
+    "AutoClassifierError",
+    "AutoVerdict",
+    "ModelAutoClassifier",
+    "NullAutoClassifier",
+    "configureAutoClassifier",
+    "getAutoClassifier",
     # 权限规则层
     "RULE_SOURCES",
     "RuleFileError",
