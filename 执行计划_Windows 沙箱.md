@@ -474,7 +474,7 @@ PY
 | 5 | ✅ | 单次启动开销 **≈1.5 s**（`echo hi`，低于 2 s 阈值） |
 | 6 | ✅ | **TaskStop 能杀干净**：Job attach 后 `sleep 300` 残留 0；`graceful=true`、`treeKill=job`，无 `srt-win` 残留 |
 | 7 | ✅ | 沙箱产物属主 `srt-sandbox`，宿主用户可删除 |
-| 8 | ❌ | **沙箱内 pytest 失败**：`dotenv` 读 `.env.local` 抛 `PermissionError`（srt-sandbox 无读权限）；`.env` 类文件对沙箱不可读本身是预期行为 |
+| 8 | ✅ | **沙箱内 pytest 通过**（8 passed / 12.6 s）。根因是 deepeval 的 pytest 插件在收集前读 `.env` / `.env.local`；命令环境加 `DEEPEVAL_DISABLE_DOTENV=1` 即可，conftest 里设置太晚（插件先加载） |
 | 9 | ✅ | 沙箱已自带重定向：`HOME=/e/<project>`、`TEMP=/tmp`；D10 大部分不必再做 |
 | 10 | 未测 | git / dubious ownership 未验证 |
 | 11 | ✅ | 无 provision 时 exit 1 + 明确签名；settings 不合法时 exit 1 并拒绝降级 |
@@ -482,7 +482,13 @@ PY
 | 13 | ✅ | C: / E: 均为 NTFS |
 | 14 | — | #6 通过，不需要 AppContainer 备选 |
 
-**Go / No-Go：#3/#4/#6 通过，#8 失败 → 当前不能进入 P2 全量。**
+**Go / No-Go：#3、#4、#6、#8 全部通过 → 可以进入 P2。**
+
+补充实测（推翻先前猜测）：
+
+- **不需要 `--profile-exclude`**：安装时的 profile 授权只覆盖工具目录，不是整个 profile。沙箱内实测 `.ssh` / `.aws` / `Desktop` / `~/.bug_repair_agent` 全部 **Permission denied**，而 `AppData\Roaming\npm` 可读。agent 状态目录本来就看不见。
+- **D10（HOME/TEMP 重定向）基本不用做**：srt 已自带（`HOME=/e/<project>`、`TEMP=/tmp`）。
+- 包裹形态最终确定为 **`-c "<bash绝对路径> <脚本文件绝对路径>"`**：脚本写进 scratch，命令行里只有两个无空格路径，避免 `cmd /d /s /c` 对引号与 `&` 的解析。
 
 三条会改变实现的结论：
 

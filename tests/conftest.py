@@ -1,8 +1,14 @@
 """测试夹具：日志根目录指向 tmp_path，任何测试都不写真实 home。"""
+import os
 import sys
 from pathlib import Path
 
 import pytest
+
+# deepeval 的 pytest 插件在导入时会把 .env / .env.local 读进环境。
+# 沙箱里以 srt-sandbox 身份跑测试时这些文件不可读（这是预期行为），
+# 读失败会中断收集，所以显式关掉：测试自己会注入需要的假密钥。
+os.environ.setdefault("DEEPEVAL_DISABLE_DOTENV", "1")
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
