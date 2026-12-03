@@ -55,7 +55,8 @@ node <entry.js> --settings <settings.json> -c "<bash.exe 8.3短路径> <scratch�
 |---|---|---|
 | 沙箱不可用 | `resolveSrt()` 为空或 `probe()` 失败 | `required` → 报错；`available` → 降级 + 标注 |
 | 启动失败 | 进程退出、未被 kill、**stdout 没有 cwd 哨兵** | `sandbox_start_failed`（附 stderr），什么都不算跑过 |
-| 命令被拦 | 有哨兵，stderr 有 `<sandbox_violations>` | 退出码照常，结果追加 `[sandbox] N violation(s): ...` |
+| 命令被拦（代理层） | 有哨兵，stderr 有 `<sandbox_violations>` | 退出码照常，结果追加 `[sandbox] N violation(s): ...` |
+| 命令被拦（文件 ACL） | 有哨兵，子进程报 `Permission denied` | 退出码照常；**没有 violations 块**（ACL 拒绝不经过 srt 的违规通道），靠 stderr 原文告知模型 |
 | 代理层拒绝 | 输出含 `host is not on the allow list` / `blocked-by-sandbox-runtime` | 同上（这条兜底是实测补的：代理 403 不带 violations 块） |
 
 ## 5. 安装与撤销（机器级变更，需一次 UAC）
@@ -95,6 +96,10 @@ node .sandbox-runtime/node_modules/@anthropic-ai/sandbox-runtime/dist/cli.js win
 - **ACL 授权是会话级的**；`srt-sandbox` 身份运行会带来文件属主变化（宿主用户仍可删）
 - **没有 CPU 配额**；内存/进程数配额来自本项目 Job，不是 SRT
 - **POSIX 后端未接入**（`bwrap` / `sandbox-exec` 需要另一套执行模型）
+- **沙箱内 `~` 指向工作根，不是用户 profile**（srt 重映射了 HOME，实测 `HOME=/e/<project>`）。
+  所以 `cat ~/.ssh/id_rsa` 在沙箱里读的是 `<project>/.ssh/...`；要验证凭据保护必须用绝对路径
+- 文件系统拒绝走 ACL，表现为 `Permission denied`，**不会**进 `<sandbox_violations>`；
+  只有代理层的网络拒绝才有违规块（这条是实测补的）
 
 ## 8. 测试
 
