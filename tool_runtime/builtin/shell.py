@@ -14,6 +14,7 @@ from shell_runtime.manager import ShellRuntime
 from ..errors import ToolError
 from ..paths import is_within
 from ..permissions import PermissionManager
+from ..sandbox_policy import policyFromContext, validateDomains
 from ..types import (
     PermissionResult,
     ToolContext,
@@ -53,6 +54,19 @@ BASH_INPUT_SCHEMA = {
         "description": {
             "type": "string",
             "description": "Short human-readable description shown in the task list.",
+        },
+        "dangerously_disable_sandbox": {
+            "type": "boolean",
+            "description": (
+                "Run this command without the OS sandbox. Always requires approval; "
+                "refused when the sandbox is required."
+            ),
+        },
+        "allowed_domains": {
+            "type": "array",
+            "items": {"type": "string"},
+            "maxItems": 20,
+            "description": "Extra hosts to allow for this command only (host, host:port, or *.example.com).",
         },
     },
     "required": ["command"],
@@ -137,14 +151,34 @@ class BashInstance(BaseToolInstance):
         timeout = payload.get("timeout")
         if timeout is not None and (not isinstance(timeout, int) or timeout < 1):
             return ValidationResult.failure("validation_error", "timeout must be a positive integer (ms)")
+        domains = payload.get("allowed_domains")
+        if domains is not None:
+            if not isinstance(domains, list):
+                return ValidationResult.failure("validation_error", "allowed_domains must be an array")
+            _, reason = validateDomains(domains)
+            if reason:
+                return ValidationResult.failure("validation_error", reason)
         return ValidationResult.success()
 
     def check_permissions(
         self, payload: dict, context: ToolContext, tool_use: ToolUse
     ) -> PermissionResult:
-        return self.permissions.check_command(
+        result = self.permissions.check_command(
             self.definition.name, self.definition.aliases, str(payload.get("command") or ""), context
         )
+        if payload.get("dangerously_disable_sandbox"):
+            mode = getattr(getattr(self.shell, "sandbox_config", None), "mode", "off")
+            if mode == "required":
+                return PermissionResult.deny(
+                    "This session requires the sandbox; disabling it is not allowed.",
+                    reason="sandbox_required",
+                )
+            if result.allowed:
+                return PermissionResult.ask(
+                    "Running this command without the OS sandbox requires approval.",
+                    reason="sandbox_disabled",
+                )
+        return result
 
     def call(self, payload: dict, context: ToolContext, parent_message=None) -> ToolResult:
         if self.shell is None:
@@ -153,7 +187,14 @@ class BashInstance(BaseToolInstance):
         timeout = payload.get("timeout")
         if timeout is not None:
             timeout = int(timeout)
-        clamped = self.shell.config.clamp_timeout(timeout)
+
+        policy = None
+        if not payload.get("dangerously_disable_sandbox"):
+            mode = getattr(getattr(self.shell, "sandbox_config", None), "mode", "off")
+            if mode != "off":
+                domains, _ = validateDomains(payload.get("allowed_domains") or [])
+                policy = policyFromContext(context, allowed_domains=domains)
+
         try:
             outcome = self.shell.run(
                 command,
@@ -161,15 +202,23 @@ class BashInstance(BaseToolInstance):
                 str(context.session_id or "adhoc"),
                 timeout_ms=timeout,
                 run_in_background=bool(payload.get("run_in_background")),
+                sandbox=policy,
             )
         except FileNotFoundError as exc:
             return ToolResult.error("shell_unavailable", str(exc))
+        except SandboxUnavailableError as exc:
+            code = "sandbox_required" if exc.reason == "required" else "sandbox_unavailable"
+            return ToolResult.error(code, f"Sandbox is not available: {exc.reason}")
         except RuntimeError as exc:
             return ToolResult.error("shell_disabled", str(exc))
         except ToolError as exc:
             return ToolResult.error(exc.code, exc.message)
         except Exception as exc:  # noqa: BLE001 - 启动失败要给模型可读原因
             return ToolResult.error("execution_error", f"{type(exc).__name__}: {exc}")
+
+        sandbox_info = (outcome.info or {}).get("sandbox", {})
+        if sandbox_info.get("start_failed"):
+            return ToolResult.error("sandbox_start_failed", outcome.text)
 
         cwd_change = self._apply_cwd(context, outcome)
         data = {
@@ -182,6 +231,7 @@ class BashInstance(BaseToolInstance):
             "cwd_change": cwd_change,
             "truncated": outcome.truncated,
             "clamped_timeout": bool(timeout is not None and outcome.timed_out_after_ms is not None),
+            "sandbox": sandbox_info,
             "text": outcome.text,
         }
         return ToolResult.ok(data)
@@ -333,7 +383,7 @@ def build_shell_definitions(
         max_result_size_chars=max_chars,
         backgrounding="self",
         remote_execution=False,
-        deciding_input_fields=("command", "timeout"),
+        deciding_input_fields=("command", "timeout", "dangerously_disable_sandbox", "allowed_domains"),
         priority=40,
         create=lambda context: BashInstance(bash, context, permissions, shell),
     )

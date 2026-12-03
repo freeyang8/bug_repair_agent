@@ -407,6 +407,12 @@ class ShellRuntime:
             extra.append(f"cwd: {task.new_cwd}")
         if task.violations:
             extra.append(formatViolations(task.violations))
+        if (
+            not task.sandbox_applied
+            and task.sandbox_reason
+            and self.sandbox_config.mode != "off"
+        ):
+            extra.append(f"[sandbox] not applied ({task.sandbox_reason}); this command ran unsandboxed")
         if task.sandbox_start_failed:
             extra.append(
                 "[sandbox] the sandbox failed to start this command; see stderr above. "
