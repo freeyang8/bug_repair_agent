@@ -27,6 +27,7 @@ from workspace.boundary import (
 )
 from workspace.paths import canonical_path
 
+from .auto_classifier import AutoClassifierError, getAutoClassifier
 from .errors import PermissionDenied
 from .paths import (
     escapes_working_directory,
@@ -449,6 +450,8 @@ class PermissionManager:
         decision_reason = analysis.reason
 
         def finish(result: PermissionResult) -> PermissionResult:
+            if result.needs_approval and context.permission_mode == "auto":
+                result = self._autoDecide(result, context, name, analysis.head, "command")
             if result.needs_approval and context.permission_mode == "dontAsk":
                 result = PermissionResult.deny(
                     f"Command is not pre-approved and permission mode is dontAsk: {analysis.head}",
@@ -622,7 +625,9 @@ class PermissionManager:
         path,
         access: str,
     ) -> PermissionResult:
-        """统一收口：dontAsk 语义 + 审计。"""
+        """统一收口：auto 分类器接管 ask + dontAsk 语义 + 审计。"""
+        if result.needs_approval and context.permission_mode == "auto":
+            result = self._autoDecide(result, context, tool, path, access)
         if result.needs_approval and context.permission_mode == "dontAsk":
             result = PermissionResult.deny(
                 f"{tool} is not pre-approved and permission mode is dontAsk: {path}",
@@ -630,6 +635,30 @@ class PermissionManager:
             )
         self._audit(result, context, tool, path, access)
         return result
+
+    @staticmethod
+    def _autoDecide(
+        result: PermissionResult, context: ToolContext, tool: str, subject, action: str
+    ) -> PermissionResult:
+        """auto 模式接管终端 ask；分类器不可用一律拒绝（fail-closed）。"""
+        try:
+            verdict = getAutoClassifier().classify(tool, str(subject), action, context)
+        except AutoClassifierError as exc:
+            return PermissionResult.deny(
+                f"Automatic permission check is unavailable ({exc}); refusing {action}: {subject}",
+                reason="auto_unavailable",
+            )
+        except Exception as exc:  # noqa: BLE001 - 任何意外都按不可用处理
+            return PermissionResult.deny(
+                f"Automatic permission check failed ({exc}); refusing {action}: {subject}",
+                reason="auto_unavailable",
+            )
+        if verdict.behavior == "allow":
+            return PermissionResult.allow(reason="auto_classifier")
+        return PermissionResult.deny(
+            verdict.reason or f"Automatic permission check denied {action}: {subject}",
+            reason="auto_classifier",
+        )
 
     @staticmethod
     def _audit(
