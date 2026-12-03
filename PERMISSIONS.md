@@ -134,7 +134,8 @@ Dispatcher._ask → ApprovalBroker.decide_request → 挂起
 - `PermissionRequest` 返回 `deny` 最先返回；`allow` 跳过 broker；`ask` 才进 broker
 - 存在 `PermissionRequest` Hook 时，`bypassPermissions` 的豁免被撤销：
   Hook 仍可 deny；Hook 回 `ask` 在 bypass 下按 **deny** 处理（没有交互通道）
-- 现有 PreToolUse / Post* Hook 的默认行为不变（异常记录后继续）
+- 现有 PreToolUse Hook 新增可选 `timeout_ms` 与 `on_error="block"`；默认行为仍是
+  "记录后继续"（`on_error="log"`），配置成 block 后异常/超时直接拒绝该次调用
 
 注册方式：
 

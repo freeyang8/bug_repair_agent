@@ -157,6 +157,41 @@ def test_hook_counts(tmp_path):
     assert counts["permission_denied"] == 1
 
 
+def test_pre_hook_error_blocks_when_configured(tmp_path):
+    runtime = _runtime(tmp_path, mode="bypassPermissions")
+
+    def boom(payload):
+        raise RuntimeError("hook exploded")
+
+    runtime.hooks.register_pre_tool_use(boom, on_error="block")
+    result = _run(runtime, tmp_path)
+    assert result.error_code == "permission_denied"
+    assert "PreToolUse hook failed" in result.message
+
+
+def test_pre_hook_error_defaults_to_log_and_continue(tmp_path):
+    runtime = _runtime(tmp_path, mode="bypassPermissions")
+
+    def boom(payload):
+        raise RuntimeError("hook exploded")
+
+    runtime.hooks.register_pre_tool_use(boom)
+    result = _run(runtime, tmp_path)
+    assert not result.is_error
+
+
+def test_pre_hook_timeout_can_block(tmp_path):
+    runtime = _runtime(tmp_path, mode="bypassPermissions")
+
+    def slow(payload):
+        time.sleep(0.3)
+
+    runtime.hooks.register_pre_tool_use(slow, timeout_ms=30, on_error="block")
+    result = _run(runtime, tmp_path)
+    assert result.error_code == "permission_denied"
+    assert "timed out" in result.message
+
+
 def test_bad_on_error_policy_rejected(tmp_path):
     runtime = _runtime(tmp_path)
     try:
