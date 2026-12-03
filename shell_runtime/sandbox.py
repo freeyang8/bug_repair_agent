@@ -239,6 +239,10 @@ def removeSettings(path: str | os.PathLike | None) -> bool:
 def wrapArgv(argv: list[str], settings_path: str | os.PathLike, *, node: str, entry: str) -> list[str]:
     """`[node, entry, --settings, p, --] + argv`。
 
+    注意：Windows 上 srt 会把 `--` 之后的 argv 用空格拼成**一个字符串**再交给
+    `cmd /d /s /c`，含空格的 token 会被打碎。真正可用的形态是
+    `-c "<shell> <script>"`，见 `buildSandboxArgv`。本函数保留给测试与 POSIX 使用。
+
     绝不返回 `.cmd` / `.bat` / `.ps1`：经 cmd.exe 会展开参数，
     模型命令里的引号与 `&` 能在沙箱之外注入（BatBadBut）。
     """
@@ -246,6 +250,57 @@ def wrapArgv(argv: list[str], settings_path: str | os.PathLike, *, node: str, en
         if str(item).lower().endswith(_SHELL_SHIM_SUFFIXES):
             raise ValueError(f"refusing to run a shell shim as the sandbox wrapper: {item}")
     return [str(node), str(entry), "--settings", str(settings_path), "--", *[str(a) for a in argv]]
+
+
+class SandboxPathError(Exception):
+    """路径含空格或缺失，无法安全地交给 `cmd /d /s /c`。"""
+
+    def __init__(self, reason: str, detail: str = "") -> None:
+        super().__init__(reason if not detail else f"{reason}: {detail}")
+        self.reason = reason
+        self.detail = detail
+
+
+def writeCommandScript(text: str, scratch_dir: str | os.PathLike, nonce: str) -> Path:
+    """把要执行的脚本落到 scratch（沙箱可读），命令行里只出现路径。"""
+    target_dir = Path(scratch_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / f"cmd-{nonce}.sh"
+    target.write_text(text, encoding="utf-8", newline="\n")
+    return target
+
+
+def buildSandboxArgv(
+    prefix: list[str],
+    settings_path: str | os.PathLike,
+    shell_path: str | os.PathLike,
+    script_path: str | os.PathLike,
+) -> list[str]:
+    """Windows 上唯一实测可用的包裹形态：`... -c "<shell> <script>"`。
+
+    - `-c` 表示"命令串原样交给 shell"，不额外转义
+    - 两个路径都必须不含空格、用反斜杠：`cmd /d /s /c` 会按空格切分，
+      含空格的路径会被撕开（`C:\\Program Files\\...` 直接报 "文件名、目录名或卷标语法不正确"）
+    """
+    shell = str(shell_path)
+    script = str(script_path).replace("/", os.sep)
+    for label, value in (("shell", shell), ("script", script)):
+        if not value:
+            raise SandboxPathError("empty_path", label)
+        if " " in value:
+            raise SandboxPathError("path_has_space", f"{label}={value}")
+    shell = shell.replace("/", os.sep) if os.name == "nt" else shell
+    return [*prefix, "--settings", str(settings_path), "-c", f"{shell} {script}"]
+
+
+def removeCommandScript(path: str | os.PathLike | None) -> bool:
+    if not path:
+        return False
+    try:
+        os.unlink(str(path))
+        return True
+    except OSError:
+        return False
 
 
 # ---------------------------------------------------------------- 违规
@@ -262,6 +317,28 @@ def parseViolations(stderr: str) -> list[str]:
             if text and text not in found:
                 found.append(text[:500])
     return found
+
+
+PROXY_DENY_HINTS = ("host is not on the allow list", "blocked-by-sandbox-runtime")
+
+
+def detectProxyDenial(text: str) -> str | None:
+    """代理层拒绝不走 <sandbox_violations>，只返回 403，需要在客户端输出里认出来。"""
+    lowered = (text or "").lower()
+    if any(hint in lowered for hint in PROXY_DENY_HINTS):
+        return "deny network-outbound (blocked by sandbox proxy allowlist)"
+    return None
+
+
+PROXY_DENY_HINTS = ("host is not on the allow list", "blocked-by-sandbox-runtime")
+
+
+def detectProxyDenial(text: str) -> str | None:
+    """代理层拒绝不走 <sandbox_violations>，只返回 403，需要在客户端输出里认出来。"""
+    lowered = (text or "").lower()
+    if any(hint in lowered for hint in PROXY_DENY_HINTS):
+        return "deny network-outbound (blocked by sandbox proxy allowlist)"
+    return None
 
 
 def formatViolations(violations: list[str]) -> str:
