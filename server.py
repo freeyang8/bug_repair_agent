@@ -4,6 +4,7 @@
 由 WorkspaceManager 持有，工具通过 ToolContext 拿到副本。
 """
 import json
+import os
 import threading
 import time
 from collections import defaultdict
@@ -24,12 +25,15 @@ import token_management as tm
 import workspace
 from agent_loop import SYSTEM_PROMPT, TOOLS, TOOL_RUNTIME, app as agent, llm as agent_llm  # 导入即完成 load_dotenv + 编译图，仅一次
 from tool_runtime import PERMISSION_MODES
+from tool_runtime.rule_store import RULE_SOURCES, RuleFileError, RuleStore, cliRulesFromEnv
 
 MODEL_NAME = "deepseek:deepseek-flash"  # 与 agent_loop.py 的 init_chat_model 参数保持一致
 WEB_DIR = Path(__file__).resolve().parent / "web"
 
 # 会话级工作空间管理器：lifespan 里创建，进程内唯一
 WORKSPACE: workspace.WorkspaceManager | None = None
+# 五层权限规则：user / project / local / cli / session
+RULE_STORE: RuleStore | None = None
 
 
 def _workspace_prompt() -> str:
@@ -44,10 +48,14 @@ def _workspace_prompt() -> str:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     """进程启动挂 Sink，退出时把三层日志尽量完整落盘。"""
-    global WORKSPACE
+    global WORKSPACE, RULE_STORE
     agent_logging.startup(model=MODEL_NAME)
     WORKSPACE = workspace.WorkspaceManager(**workspace.defaultsFromEnv(WEB_DIR.parent))
     TOOL_RUNTIME.workspace_manager = WORKSPACE
+    # 规则文件坏 JSON 时这里直接抛错（startup 失败），不静默清空 deny 规则
+    RULE_STORE = RuleStore(manager=TOOL_RUNTIME.permissions, cli_rules=cliRulesFromEnv())
+    TOOL_RUNTIME.rule_store = RULE_STORE
+    RULE_STORE.reload()
     _install_workspace_prompt()
     # Token 统计：注册上下文来源与精确计数通道（本地估算零成本，精确计数按需触发）
     tm.configureTokenManagement(
@@ -77,11 +85,13 @@ async def lifespan(_: FastAPI):
                 agent_logging.logError(e, source="shell")
         agent_logging.shutdownFlush()
         TOOL_RUNTIME.workspace_manager = None
+        TOOL_RUNTIME.rule_store = None
         from agent_loop import setShellNotificationProvider, setWorkspacePromptProvider
 
         setWorkspacePromptProvider(None)
         setShellNotificationProvider(None)
         WORKSPACE = None
+        RULE_STORE = None
 
 
 def _shell_notifications() -> list[dict]:
@@ -99,6 +109,31 @@ def _install_workspace_prompt() -> None:
 
     setWorkspacePromptProvider(_workspace_prompt)
     setShellNotificationProvider(_shell_notifications)
+
+
+def _reload_rules(session_id: str, *, strict: bool = False) -> dict:
+    """按会话的 cwd / 信任状态重读五层规则。规则文件坏 JSON 只在显式入口报错。"""
+    store, manager = RULE_STORE, WORKSPACE
+    if store is None or manager is None:
+        return {}
+    try:
+        return store.reload(manager.context_for(session_id), session_id=session_id)
+    except RuleFileError as exc:
+        if strict:
+            raise
+        agent_logging.logError(exc, source="permission")
+        return {}
+
+
+def _raise_rule_file_error(error: RuleFileError):
+    raise HTTPException(
+        status_code=400,
+        detail={
+            "error_code": "rule_file_error",
+            "message": str(error),
+            "path": error.path,
+        },
+    )
 
 
 
@@ -132,7 +167,8 @@ def _ensure_restored(session_id: str) -> None:
     if WORKSPACE is not None:
         try:
             WORKSPACE.context_for(session_id)
-        except Exception as e:  # noqa: BLE001 - 工作空间损坏不能挡住对话
+            _reload_rules(session_id)
+        except Exception as e:  # noqa: BLE001 - 工作空间/规则损坏不能挡住对话
             agent_logging.logError(e, source="workspace")
     try:
         msgs = session_store.load_messages(session_id)
@@ -274,6 +310,8 @@ def reset(session_id: str):
         _restored.discard(session_id)
         if WORKSPACE is not None:
             WORKSPACE.reset(session_id)  # 工作空间回到启动默认值，并落一条审计
+        if RULE_STORE is not None:
+            RULE_STORE.clearSession(session_id)  # session 层规则随会话一起清掉
         shell = getattr(TOOL_RUNTIME, "shell", None)
         if shell is not None:
             shell.sweep(session_id)  # 该会话的后台任务随会话一起清掉
@@ -460,6 +498,9 @@ def _workspace_payload(session_id: str) -> dict:
     manager = _workspace_manager()
     data = manager.describe(session_id)
     data["sandbox"] = workspace.sandboxCapabilities().to_dict()
+    if RULE_STORE is not None:
+        data["rules"] = RULE_STORE.describe(session_id)
+        data["rule_stats"] = RULE_STORE.stats()
     return data
 
 
@@ -475,10 +516,22 @@ def workspace_capabilities():
         "trust_statuses": list(workspace.TRUST_STATUSES),
         "sensitive_patterns": list(workspace.DEFAULT_SENSITIVE_PATTERNS),
         "project_settings_path": workspace.PROJECT_SETTINGS_PATH,
+        "local_settings_path": workspace.LOCAL_SETTINGS_PATH,
+        "rule_sources": list(RULE_SOURCES),
+        "rule_syntax": [
+            "Bash(npm test)            精确匹配命令",
+            "Bash(npm test:*)          前缀匹配",
+            "Read(//src/**)            相对工作根",
+            "Edit(~/.config/app.json)  相对 home",
+            "Read(C:/work/app/**)      绝对路径",
+            "Write                     该工具全部",
+        ],
+        "user_rules_path": str(RULE_STORE.user_path) if RULE_STORE is not None else "",
         "notes": [
             "Workspace 边界与权限是应用层强制；当前平台没有可用的文件系统沙箱。",
             "项目级配置只在 trust=trusted 时采纳，且只能收紧限制。",
             "追加目录必须显式授权，不能通过它绕过敏感路径。",
+            "项目层与 localSettings 只收 ask/deny；allow 一律忽略。",
         ],
     }
 
@@ -519,6 +572,10 @@ def workspace_set_cwd(session_id: str, req: CwdRequest):
         manager.set_cwd(session_id, req.path)
     except workspace.WorkspaceError as error:
         _raise_workspace_error(error)
+    try:
+        _reload_rules(session_id, strict=True)  # 新目录的项目规则随 cwd 一起切换
+    except RuleFileError as error:
+        _raise_rule_file_error(error)
     return _workspace_payload(session_id)
 
 
@@ -547,6 +604,10 @@ def workspace_trust(session_id: str, req: TrustRequest):
         manager.set_trust(session_id, req.status)
     except workspace.WorkspaceError as error:
         _raise_workspace_error(error)
+    try:
+        _reload_rules(session_id, strict=True)  # 信任状态决定项目配置是否被采纳
+    except RuleFileError as error:
+        _raise_rule_file_error(error)
     return _workspace_payload(session_id)
 
 

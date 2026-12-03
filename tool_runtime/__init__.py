@@ -63,6 +63,17 @@ from .paths import (
 from .permissions import ContentVerdict, PermissionManager, PermissionRule
 from .registry import ToolRegistry
 from .results import ResultManager, ToolResultBlock, blocks_to_text
+from .rule_store import (
+    RULE_SOURCES,
+    RuleFileError,
+    RuleParseError,
+    RuleStore,
+    cliRulesFromEnv,
+    formatRule,
+    parseRule,
+    parseRuleList,
+    resolveCanonicalTool,
+)
 from .runtime import ToolRuntime, build_default_runtime
 from .types import (
     PERMISSION_MODES,
@@ -131,6 +142,16 @@ __all__ = [
     "PermissionManager",
     "PermissionRule",
     "ContentVerdict",
+    # 权限规则层
+    "RULE_SOURCES",
+    "RuleFileError",
+    "RuleParseError",
+    "RuleStore",
+    "cliRulesFromEnv",
+    "formatRule",
+    "parseRule",
+    "parseRuleList",
+    "resolveCanonicalTool",
     "expand_path",
     "canonical_path",
     "path_spellings",

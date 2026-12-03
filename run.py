@@ -5,6 +5,7 @@
 进程内全局变量在 reload / 子进程场景下会丢，环境变量在两种启动方式下一致。
 """
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
@@ -76,6 +77,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="项目可信状态：只有 trusted 才采纳项目级配置与 Hooks",
     )
     parser.add_argument(
+        "--allow",
+        action="append",
+        default=[],
+        metavar="RULE",
+        help="允许规则，可重复。例：--allow 'Bash(pytest:*)'",
+    )
+    parser.add_argument(
+        "--ask",
+        action="append",
+        default=[],
+        metavar="RULE",
+        help="询问规则，可重复。例：--ask 'Bash(git push:*)'",
+    )
+    parser.add_argument(
+        "--deny",
+        action="append",
+        default=[],
+        metavar="RULE",
+        help="拒绝规则，可重复。例：--deny 'Bash(rm:*)'",
+    )
+    parser.add_argument(
         "--untrust",
         dest="trust",
         action="store_const",
@@ -106,6 +128,17 @@ def apply_workspace_env(args) -> None:
         os.environ[workspace_config.ENV_PERMISSION_MODE] = args.permission_mode
     if args.trust:
         os.environ[workspace_config.ENV_TRUST] = args.trust
+    rules = [
+        {"behavior": behavior, "rule": text}
+        for behavior, items in (
+            ("allow", args.allow),
+            ("ask", args.ask),
+            ("deny", args.deny),
+        )
+        for text in items
+    ]
+    if rules:
+        os.environ[workspace_config.ENV_RULES_CLI] = json.dumps(rules, ensure_ascii=False)
 
 
 def main(argv=None) -> int:

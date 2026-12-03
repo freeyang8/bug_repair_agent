@@ -30,6 +30,7 @@ class ToolRuntime:
     base_context: ToolContext
     workspace_manager: object | None = None
     shell: object | None = None
+    rule_store: object | None = None
     _tools: list | None = field(default=None, repr=False)
 
     # ---------------------------------------------------------- 视图
@@ -130,6 +131,7 @@ def build_default_runtime(
     rules: Sequence = (),
     content_policies: Sequence = (),
     approval=None,
+    rule_store=None,
     registry: ToolRegistry | None = None,
     register_builtins: bool = True,
     workspace_manager=None,
@@ -169,6 +171,8 @@ def build_default_runtime(
         session_id=session_id,
         features=frozenset(features),
     )
+    if rule_store is not None:
+        rule_store.attach(permissions)
     return ToolRuntime(
         registry=registry,
         discovery=discovery,
@@ -178,4 +182,5 @@ def build_default_runtime(
         base_context=context,
         workspace_manager=workspace_manager,
         shell=shell,
+        rule_store=rule_store,
     )
