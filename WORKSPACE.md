@@ -221,17 +221,22 @@ python run.py --cwd D:/Projects/App --add-dir D:/Projects/Shared \
 
 ## 11. OS Sandbox：诚实的能力说明
 
-文件工具在**当前进程内**用 Python 直接读写，没有把执行放进子进程，因此：
+**文件工具**在**当前进程内**用 Python 直接读写，没有把执行放进子进程，因此：
 
 - Linux `bwrap`、macOS `sandbox-exec` 需要"启动被沙箱包裹的子进程"才生效 → **未实现**
-- Windows 未接入 AppContainer / Job Object → **未实现**
-- 默认适配器 `NullSandbox`：`available=False`、`mechanism=none`，**不拦截也不假装拦截**
+- 路径型适配器 `NullSandbox`：`available=False`、`mechanism=none`，**不拦截也不假装拦截**
+
+**Bash 子进程**（Shell Runtime）在 **Windows 上已接入 srt-win 沙箱**：
+WFP 出口围栏（按 `srt-sandbox` 账户 SID 匹配）+ 写受限令牌 + 显式 NTFS ACL，
+网络默认全拒、只通 allowlist，写只允许 Workspace roots + scratch。
+详见 `SANDBOX.md`。Linux / macOS 后端未实现。
 
 接口已就位：`setSandbox(adapter)`、`checkAccess(path, access)`、`sandboxPlan(roots)`。
-把工具执行改成子进程（或容器）时，实现一个适配器并把 Workspace Roots 作为
+把文件工具执行改成子进程（或容器）时，实现一个适配器并把 Workspace Roots 作为
 可读写目录传入即可。沙箱拒绝会以 `sandbox_violation` 结构化返回给模型。
 
-**应用层 Workspace + 权限是本项目当前唯一的强制防线。** 不要把它描述成 OS 级沙箱。
+**对文件工具而言，应用层 Workspace + 权限仍是唯一防线**；不要把这个项目描述成
+"整个 agent 都在 OS 沙箱里"——沙箱只包 Bash 拉起的命令。
 
 ---
 
