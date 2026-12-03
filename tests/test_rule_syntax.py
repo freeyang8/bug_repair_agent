@@ -11,6 +11,7 @@ from tool_runtime.rule_store import (
     parseRule,
     parseRuleList,
     resolveCanonicalTool,
+    suggestRule,
 )
 
 HOME = Path.home().as_posix()
@@ -200,3 +201,26 @@ def test_unknown_tool_rule_is_kept():
     rule = parseRule("FutureTool(x)")
     assert rule.tool == "FutureTool"
     assert rule.pattern == "x"
+
+
+# ---------------------------------------------------------------- 建议规则
+
+
+def test_suggest_bash_prefix_rule(tmp_path):
+    context = _ctx(tmp_path)
+    suggestion = suggestRule("Bash", {"command": "head -n 5 a.txt"}, context)
+    assert suggestion == ("Bash(head -n 5 a.txt:*)",)
+    assert parseRule(suggestion[0]).pattern == "head -n 5 a.txt*"
+
+
+def test_suggest_skips_chained_commands(tmp_path):
+    assert suggestRule("Bash", {"command": "ls; rm -rf build"}, _ctx(tmp_path)) == ()
+
+
+def test_suggest_file_rule_uses_absolute_path(tmp_path):
+    outside = tmp_path.parent / "outside.txt"
+    suggestion = suggestRule("Write", {"file_path": str(outside)}, _ctx(tmp_path))
+    assert len(suggestion) == 1
+    parsed = parseRule(suggestion[0])
+    assert parsed.tool == "Write"
+    assert parsed.pattern == outside.as_posix()

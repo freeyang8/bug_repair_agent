@@ -259,6 +259,50 @@ def parseRuleList(
     return rules, errors
 
 
+def suggestRule(tool_name: str, payload: Mapping | None, context=None) -> tuple[str, ...]:
+    """给出"要允许这次调用，应该加哪条规则"的建议；生成不出安全规则就不给。"""
+    data = dict(payload or {})
+    tool = resolveCanonicalTool(tool_name)
+    cwd = getattr(context, "cwd", None) or Path.cwd()
+
+    text = ""
+    if tool in COMMAND_TOOLS:
+        command = str(data.get("command") or "").strip()
+        if not command:
+            return ()
+        try:
+            from shell_runtime import classify
+
+            analysis = classify(command, cwd)
+        except Exception:  # noqa: BLE001
+            return ()
+        # 多段命令（`ls; rm -rf`）没有安全的前缀规则
+        if getattr(analysis, "forbidden", None) is not None or len(analysis.segments) != 1:
+            return ()
+        head = str(analysis.head or "").strip()
+        if not head:
+            return ()
+        text = f"Bash({head}:*)"
+    elif tool in FILE_TOOLS:
+        value = data.get("file_path")
+        if not value:
+            return ()
+        from workspace.paths import expand_path
+
+        target = to_posix(expand_path(value, cwd))
+        text = formatRule(PermissionRule("allow", tool, target))
+    elif tool in ("TaskOutput", "TaskStop"):
+        text = tool
+    else:
+        return ()
+
+    try:
+        parseRule(text)  # 建议本身必须能被语法解析回来
+    except RuleParseError:
+        return ()
+    return (text,)
+
+
 # ---------------------------------------------------------------- CLI 来源
 
 
@@ -601,4 +645,5 @@ __all__ = [
     "parseRule",
     "parseRuleList",
     "resolveCanonicalTool",
+    "suggestRule",
 ]

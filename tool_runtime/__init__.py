@@ -5,6 +5,7 @@ Read / Write / Edit 只负责各自的文件操作，服从同一套路径与权
 其中 Read 走独立读取路径，Write 与 Edit 共用同一个写入事务。
 """
 from .agent_bridge import DispatcherTool, args_model_from_schema, build_runtime_tools
+from .approval import ApprovalBroker, ApprovalError, PendingApproval
 from .builtin import (
     BASH_TOOL_ID,
     EDIT_TOOL_ID,
@@ -142,6 +143,10 @@ __all__ = [
     "PermissionManager",
     "PermissionRule",
     "ContentVerdict",
+    # 审批通道
+    "ApprovalBroker",
+    "ApprovalError",
+    "PendingApproval",
     # 权限规则层
     "RULE_SOURCES",
     "RuleFileError",

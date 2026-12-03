@@ -5,6 +5,8 @@ ERROR_CODES = (
     "validation_error",
     "permission_denied",
     "permission_required",
+    "approval_denied",
+    "approval_timeout",
     "sandbox_violation",
     "execution_error",
     "tool_not_found",
