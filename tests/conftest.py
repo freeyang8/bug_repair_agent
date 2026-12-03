@@ -134,7 +134,10 @@ def _isolated_shell_runtime(monkeypatch):
 def _isolated_tool_runtime():
     """工具运行时的进程级状态（读状态/锁/历史/暂存/钩子）逐测试复位。"""
     import tool_runtime
+    from tool_runtime import auto_classifier
 
     tool_runtime.resetForTests()
+    auto_classifier.resetForTests()
     yield
     tool_runtime.resetForTests()
+    auto_classifier.resetForTests()
