@@ -162,20 +162,25 @@ def renderSettings(policy: SandboxPolicy) -> dict:
             deny_write.append(os.path.join(root, GIT_CONFIG))
     deny_write.extend(policy.deny_write)
 
+    # srt 0.0.83 的 schema：filesystem 的 denyRead / allowWrite / denyWrite 与
+    # network 的 allowedDomains / deniedDomains 都是必填数组；缺一项直接拒绝运行。
     filesystem = {
         "allowWrite": _dedupe(allow_write),
         "denyWrite": _dedupe(deny_write),
         "denyRead": _dedupe(policy.deny_read),
+        "allowRead": _dedupe(
+            list(policy.allow_read) + ([policy.scratch_dir] if policy.scratch_dir else [])
+        ),
     }
-    if policy.allow_read or policy.scratch_dir:
-        filesystem["allowRead"] = _dedupe(list(policy.allow_read) + ([policy.scratch_dir] if policy.scratch_dir else []))
 
-    settings: dict = {"filesystem": filesystem}
-    if policy.allowed_domains:
-        settings["network"] = {
+    settings: dict = {
+        "network": {
             "allowedDomains": _dedupe(policy.allowed_domains),
+            "deniedDomains": [],
             "strictAllowlist": True,
-        }
+        },
+        "filesystem": filesystem,
+    }
     if policy.safe_directories:
         settings["git"] = {"safeDirectories": _dedupe(policy.safe_directories)}
     return settings

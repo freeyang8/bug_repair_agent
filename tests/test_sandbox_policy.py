@@ -51,7 +51,9 @@ def test_render_settings_golden(tmp_path):
     assert os.path.join(root, ".git", "hooks") in settings["filesystem"]["denyWrite"]
     assert os.path.join(root, ".git", "config") in settings["filesystem"]["denyWrite"]
     assert settings["filesystem"]["denyRead"] == [str(tmp_path / "home")]
-    assert settings["network"] == {"allowedDomains": ["pypi.org"], "strictAllowlist": True}
+    assert settings["network"]["allowedDomains"] == ["pypi.org"]
+    assert settings["network"]["deniedDomains"] == []
+    assert settings["network"]["strictAllowlist"] is True
 
 
 def test_allow_read_includes_scratch(tmp_path):
@@ -66,9 +68,11 @@ def test_allow_git_config_removes_config_deny(tmp_path):
     assert os.path.join(root, ".git", "hooks") in settings["filesystem"]["denyWrite"]
 
 
-def test_empty_domains_omits_network_section(tmp_path):
+def test_empty_domains_still_emits_required_network_keys(tmp_path):
     settings = renderSettings(policy(tmp_path, allowed_domains=()))
-    assert "network" not in settings  # 交给 srt 内置默认（全拒）
+    # srt 的 schema 要求 network 段必须存在且带这两个数组，缺一项会拒绝运行
+    assert settings["network"]["allowedDomains"] == []
+    assert settings["network"]["deniedDomains"] == []
 
 
 def test_paths_are_deduped_and_absolute(tmp_path):
