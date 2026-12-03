@@ -459,3 +459,35 @@ PY
 
 **Go / No-Go 状态：未判定**（缺 #3/#4/#6/#8）。
 
+---
+
+### P0 结论（第二轮，安装后实测，2026-12-03）
+
+用户已执行 `windows-install`：`srt-sandbox` 账户 + `sandbox-runtime-users` 组 + WFP 4 条过滤器（端口段 60080-60089）+ profile 读授权（55 目录 / 71 排除 / 56 跳过，耗时 68 s）。
+
+| # | 结果 | 说明 |
+|---|---|---|
+| 1 | ✅ | entry = `dist/cli.js`，`node <entry> --version` → `0.0.83`；项目内安装 |
+| 2 | ✅ | 沙箱内 `whoami` → `...\srt-sandbox`，身份切换生效 |
+| 3 | ✅ | **网络围栏**：`pypi.org` → 200；`example.com` → `ProxyError: Tunnel connection failed: 403 host is not on the allow list` |
+| 4 | ◐ | 写 root 内成功；**`denyRead` 在 profile 内任何路径都会挂死（>25 s 无响应）**；`denyRead` 在 write root 外（`E:\software`）直接失败：`srt-win acl grant --persistent exited 1` |
+| 5 | ✅ | 单次启动开销 **≈1.5 s**（`echo hi`，低于 2 s 阈值） |
+| 6 | ✅ | **TaskStop 能杀干净**：Job attach 后 `sleep 300` 残留 0；`graceful=true`、`treeKill=job`，无 `srt-win` 残留 |
+| 7 | ✅ | 沙箱产物属主 `srt-sandbox`，宿主用户可删除 |
+| 8 | ❌ | **沙箱内 pytest 失败**：`dotenv` 读 `.env.local` 抛 `PermissionError`（srt-sandbox 无读权限）；`.env` 类文件对沙箱不可读本身是预期行为 |
+| 9 | ✅ | 沙箱已自带重定向：`HOME=/e/<project>`、`TEMP=/tmp`；D10 大部分不必再做 |
+| 10 | 未测 | git / dubious ownership 未验证 |
+| 11 | ✅ | 无 provision 时 exit 1 + 明确签名；settings 不合法时 exit 1 并拒绝降级 |
+| 12 | ◐ | schema 支持 `{path, literal: true}` 显式字面量；glob 行为未测 |
+| 13 | ✅ | C: / E: 均为 NTFS |
+| 14 | — | #6 通过，不需要 AppContainer 备选 |
+
+**Go / No-Go：#3/#4/#6 通过，#8 失败 → 当前不能进入 P2 全量。**
+
+三条会改变实现的结论：
+
+1. **包裹方式必须改**：`-- <argv>` 会被 srt 用空格拼成含空格的单 token，再被 `cmd /d /s /c` 打碎（`'E:' 不是内部或外部命令`）。正确入口是 **`-c "<bash路径> <脚本路径>"`**（`-c` 不转义、原样交给 cmd）；两个路径都必须**不含空格**且用反斜杠（`C:\Program Files\...` 会失败，需 8.3 短路径或改用无空格 bash）。
+2. **`denyRead` 在 Windows 上基本不可用**：profile 内路径必挂死；write root 外路径直接 acl 失败。凭据目录已由安装时的 profile exclusion 兜底；但 **agent home（`~/.bug_repair_agent`）在 profile 内，无法用 denyRead 隐藏** —— 要么重装时加 `--profile-exclude`，要么把 home 移出 profile。
+3. **沙箱内跑 pytest 会被 `.env` 读失败打断**：需要在测试侧先注入 dummy 环境变量（不 import 前读 .env），或让 `.env` 对沙箱只读授权（等于放弃这层保护）。
+
+
