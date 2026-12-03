@@ -20,11 +20,43 @@ from .config import ShellConfig
 from .manager import RunOutcome, ShellRuntime
 from .output import OutputBuffer, decodeOutput, formatResult, stripAnsi
 from .process import capabilities, discoverShell, pidAlive, scrubEnv
+from .sandbox import (
+    SANDBOX_MODES,
+    SandboxConfig,
+    SandboxMode,
+    SandboxPolicy,
+    findEntry,
+    formatViolations,
+    parseViolations,
+    probe,
+    renderSettings,
+    resetProbeCache,
+    resolveSrt,
+    volumeFileSystem,
+    wrapArgv,
+    writeSettings,
+    removeSettings,
+)
 from .tasks import ShellTask, TaskRegistry
 
 __all__ = [
     "CommandAnalysis",
     "OutputBuffer",
+    "SANDBOX_MODES",
+    "SandboxConfig",
+    "SandboxMode",
+    "SandboxPolicy",
+    "findEntry",
+    "formatViolations",
+    "parseViolations",
+    "probe",
+    "renderSettings",
+    "resetProbeCache",
+    "resolveSrt",
+    "volumeFileSystem",
+    "wrapArgv",
+    "writeSettings",
+    "removeSettings",
     "RunOutcome",
     "ShellConfig",
     "ShellRuntime",
