@@ -65,6 +65,7 @@ def test_apply_workspace_env(tmp_path, monkeypatch):
         workspace_config.ENV_RESTRICTED,
         workspace_config.ENV_PERMISSION_MODE,
         workspace_config.ENV_TRUST,
+        workspace_config.ENV_RULES_CLI,
     ):
         monkeypatch.delenv(key, raising=False)
 
@@ -90,3 +91,19 @@ def test_apply_workspace_env(tmp_path, monkeypatch):
     assert os.environ[workspace_config.ENV_PERMISSION_MODE] == "plan"
     assert os.environ[workspace_config.ENV_TRUST] == "untrusted"
     assert workspace_config.ENV_ORIGINAL_CWD in os.environ
+
+
+def test_rule_flags_become_json(monkeypatch):
+    import json
+
+    monkeypatch.delenv(workspace_config.ENV_RULES_CLI, raising=False)
+    args = run.build_parser().parse_args(
+        ["--allow", "Bash(pytest:*)", "--ask", "Write(//x.txt)", "--deny", "Bash(rm:*)"]
+    )
+    run.apply_workspace_env(args)
+    data = json.loads(os.environ[workspace_config.ENV_RULES_CLI])
+    assert data == [
+        {"behavior": "allow", "rule": "Bash(pytest:*)"},
+        {"behavior": "ask", "rule": "Write(//x.txt)"},
+        {"behavior": "deny", "rule": "Bash(rm:*)"},
+    ]

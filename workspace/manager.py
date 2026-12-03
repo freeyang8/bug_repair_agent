@@ -26,6 +26,7 @@ from .context import (
 from .paths import canonical_path, expand_path, is_within
 
 PROJECT_SETTINGS_PATH = ".bug_repair_agent/settings.json"
+LOCAL_SETTINGS_PATH = ".bug_repair_agent/settings.local.json"
 
 
 class WorkspaceError(Exception):
@@ -66,18 +67,34 @@ def _permission_modes() -> tuple[str, ...]:
         return ("default", "acceptEdits", "plan", "dontAsk", "auto", "bypassPermissions")
 
 
-def readProjectSettings(cwd) -> dict | None:
-    """读项目级配置（是否采纳由调用方按 trust 决定）。"""
+def _readSettingsFile(path: Path, *, strict: bool) -> dict | None:
     import json
 
-    path = Path(cwd) / PROJECT_SETTINGS_PATH
     if not path.exists():
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+    except Exception as exc:  # noqa: BLE001
+        # 默认宽容（工作空间初始化不能因为坏文件挡住对话）；
+        # 权限规则层用 strict=True，坏 JSON 必须让启动失败，否则等于静默放宽权限。
+        if strict:
+            raise ValueError(str(exc)) from exc
         return {}
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        if strict:
+            raise ValueError("top-level value must be an object")
+        return {}
+    return data
+
+
+def readProjectSettings(cwd, *, strict: bool = False) -> dict | None:
+    """读项目级配置（是否采纳由调用方按 trust 决定）。"""
+    return _readSettingsFile(Path(cwd) / PROJECT_SETTINGS_PATH, strict=strict)
+
+
+def readLocalSettings(cwd, *, strict: bool = False) -> dict | None:
+    """读本机私有配置（不入库，同样只收收紧项）。"""
+    return _readSettingsFile(Path(cwd) / LOCAL_SETTINGS_PATH, strict=strict)
 
 
 class WorkspaceManager:
@@ -305,17 +322,22 @@ class WorkspaceManager:
                 block_file_tool_reads_outside_working_directories=bool(block_reads_outside)
             )
         updated = ctx.replace(permissions=permissions, **changes)
+        import json
+
         audit.recordWorkspaceAudit(
             session_id,
             "permissions_updated",
             decision="allow",
             reason="user_settings",
             restricted=updated.restricted,
-            detail={
-                "mode": updated.permissions.mode,
-                "blockWrites": updated.permissions.block_writes_outside_working_directories,
-                "blockReads": updated.permissions.block_file_tool_reads_outside_working_directories,
-            },
+            detail=json.dumps(
+                {
+                    "mode": updated.permissions.mode,
+                    "blockWrites": updated.permissions.block_writes_outside_working_directories,
+                    "blockReads": updated.permissions.block_file_tool_reads_outside_working_directories,
+                },
+                ensure_ascii=False,
+            ),
         )
         return self._commit(session_id, updated)
 

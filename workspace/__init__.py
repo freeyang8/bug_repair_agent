@@ -33,10 +33,12 @@ from .context import (
     directory_entry,
 )
 from .manager import (
+    LOCAL_SETTINGS_PATH,
     PROJECT_SETTINGS_PATH,
     WorkspaceDefaults,
     WorkspaceError,
     WorkspaceManager,
+    readLocalSettings,
     readProjectSettings,
 )
 from .paths import (
@@ -82,10 +84,12 @@ __all__ = [
     "WorkspacePermissions",
     "directory_entry",
     # manager
+    "LOCAL_SETTINGS_PATH",
     "PROJECT_SETTINGS_PATH",
     "WorkspaceDefaults",
     "WorkspaceError",
     "WorkspaceManager",
+    "readLocalSettings",
     "readProjectSettings",
     # paths
     "canonical_for_write",

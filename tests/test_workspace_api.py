@@ -36,6 +36,14 @@ def test_capabilities(client):
     assert "acceptEdits" in data["permission_modes"]
     assert "dontAsk" in data["permission_modes"]
     assert data["project_settings_path"] == ".bug_repair_agent/settings.json"
+    assert data["local_settings_path"] == ".bug_repair_agent/settings.local.json"
+    assert data["rule_sources"] == ["user", "project", "local", "cli", "session"]
+
+
+def test_workspace_reports_rule_counts(client):
+    data = client.get("/workspace/api-rules").json()
+    assert set(data["rules"]) == {"user", "project", "local", "cli", "session"}
+    assert data["rules"]["user"] == 0
 
 
 def test_default_workspace(client, dirs):

@@ -45,10 +45,27 @@ class PermissionRule:
     tool: str = "*"
     pattern: str = "*"
     source: str = "config"
+    session_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.behavior not in ("allow", "ask", "deny"):
             raise ValueError(f"invalid rule behavior: {self.behavior!r}")
+
+    def applies_to_session(self, session_id=None) -> bool:
+        """session 层规则只在该会话生效；其余层对所有会话生效。"""
+        if self.session_id is None:
+            return True
+        if session_id is None:
+            return False
+        return str(self.session_id) == str(session_id)
+
+    def __str__(self) -> str:
+        tool = (self.tool or "*").strip() or "*"
+        pattern = (self.pattern or "*").strip() or "*"
+        if tool == "*" or pattern == "*":
+            return tool
+        return f"{tool}({pattern})"
+
 
     def matches_tool(self, name: str, aliases: Sequence[str] = ()) -> bool:
         target = (self.tool or "*").strip().lower()
@@ -119,10 +136,18 @@ class PermissionManager:
         self.rules.append(self._coerce(rule))
 
     def _match_rule(
-        self, behavior: str, name: str, aliases: Sequence[str], path, roots: Sequence
+        self,
+        behavior: str,
+        name: str,
+        aliases: Sequence[str],
+        path,
+        roots: Sequence,
+        session_id=None,
     ) -> PermissionRule | None:
         for rule in self.rules:
             if rule.behavior != behavior:
+                continue
+            if not rule.applies_to_session(session_id):
                 continue
             if not rule.matches_tool(name, aliases):
                 continue
@@ -150,7 +175,7 @@ class PermissionManager:
         context: ToolContext,
     ) -> PermissionResult:
         roots = context.roots()
-        rule = self._match_rule("deny", name, aliases, path, roots)
+        rule = self._match_rule("deny", name, aliases, path, roots, context.session_id)
         if rule is not None:
             return self._finish(
                 PermissionResult.deny(
@@ -186,7 +211,7 @@ class PermissionManager:
                 "read",
             )
 
-        ask_rule = self._match_rule("ask", name, aliases, path, roots)
+        ask_rule = self._match_rule("ask", name, aliases, path, roots, context.session_id)
         if ask_rule is not None:
             return self._finish(
                 PermissionResult.ask(f"Reading {path} requires approval.", reason="ask_rule"),
@@ -195,7 +220,7 @@ class PermissionManager:
                 path,
                 "read",
             )
-        allow_rule = self._match_rule("allow", name, aliases, path, roots)
+        allow_rule = self._match_rule("allow", name, aliases, path, roots, context.session_id)
         if allow_rule is not None:
             return self._finish(
                 PermissionResult.allow(reason="allow_rule"), context, name, path, "read"
@@ -236,7 +261,7 @@ class PermissionManager:
         replaces: str | None = None,
     ) -> PermissionResult:
         roots = context.roots()
-        rule = self._match_rule("deny", name, aliases, path, roots)
+        rule = self._match_rule("deny", name, aliases, path, roots, context.session_id)
         if rule is not None:
             return self._finish(
                 PermissionResult.deny(
@@ -294,7 +319,7 @@ class PermissionManager:
                 "write",
             )
 
-        ask_rule = self._match_rule("ask", name, aliases, path, roots)
+        ask_rule = self._match_rule("ask", name, aliases, path, roots, context.session_id)
         if ask_rule is not None:
             return self._finish(
                 PermissionResult.ask(f"Modifying {path} requires approval.", reason="ask_rule"),
@@ -303,7 +328,7 @@ class PermissionManager:
                 path,
                 "write",
             )
-        allow_rule = self._match_rule("allow", name, aliases, path, roots)
+        allow_rule = self._match_rule("allow", name, aliases, path, roots, context.session_id)
         if allow_rule is not None:
             return self._finish(
                 PermissionResult.allow(reason="allow_rule"), context, name, path, "write"
@@ -432,7 +457,7 @@ class PermissionManager:
             self._auditCommand(result, context, name, analysis)
             return result
 
-        rule = self._match_command_rule("deny", name, aliases, analysis.command)
+        rule = self._match_command_rule("deny", name, aliases, analysis.command, context.session_id)
         if rule is not None:
             return finish(
                 PermissionResult.deny(
@@ -480,7 +505,7 @@ class PermissionManager:
                 )
             )
 
-        ask_rule = self._match_command_rule("ask", name, aliases, analysis.command)
+        ask_rule = self._match_command_rule("ask", name, aliases, analysis.command, context.session_id)
         if ask_rule is not None:
             return finish(
                 PermissionResult.ask(
@@ -488,7 +513,7 @@ class PermissionManager:
                 )
             )
 
-        allow_rule = self._match_command_rule("allow", name, aliases, analysis.head)
+        allow_rule = self._match_command_rule("allow", name, aliases, analysis.head, context.session_id)
         if allow_rule is not None and analysis.forbidden is None:
             tail = analysis.segments[1:]
             if all(classify(item, context.cwd).read_only for item in tail):
@@ -517,10 +542,17 @@ class PermissionManager:
         )
 
     def _match_command_rule(
-        self, behavior: str, name: str, aliases: Sequence[str], subject: str
+        self,
+        behavior: str,
+        name: str,
+        aliases: Sequence[str],
+        subject: str,
+        session_id=None,
     ) -> PermissionRule | None:
         for rule in self.rules:
             if rule.behavior != behavior:
+                continue
+            if not rule.applies_to_session(session_id):
                 continue
             if not rule.matches_tool(name, aliases):
                 continue
