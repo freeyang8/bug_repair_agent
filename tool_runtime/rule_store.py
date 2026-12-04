@@ -43,20 +43,34 @@ CANONICAL_TOOLS = (
     "Write",
     "Edit",
     "Bash",
+    "Glob",
+    "Grep",
+    "NotebookEdit",
+    "WebFetch",
+    "WebSearch",
+    "Task",
+    "TodoWrite",
+    "Skill",
+    "REPL",
+    "JavaScript",
+    "AskUserQuestion",
     "TaskOutput",
     "TaskStop",
     "TaskCreate",
     "TaskList",
     "TaskGet",
     "TaskUpdate",
+    "ToolSearch",
+    "SendUserMessage",
+    "PowerShell",
 )
 DEFAULT_TOOL_ALIASES = {
     "shell": "Bash",
     "killshell": "TaskStop",
     "killbash": "TaskStop",
 }
-FILE_TOOLS = {"Read", "Write", "Edit"}
-COMMAND_TOOLS = {"Bash"}
+FILE_TOOLS = {"Read", "Write", "Edit", "Glob", "Grep", "NotebookEdit"}
+COMMAND_TOOLS = {"Bash", "PowerShell"}
 
 _TOOL_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
 _DRIVE_ABSOLUTE = re.compile(r"^[A-Za-z]:/")

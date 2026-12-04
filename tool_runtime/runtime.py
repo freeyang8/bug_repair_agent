@@ -8,7 +8,7 @@ from typing import Sequence
 from agent_logging import context as log_context
 
 from .agent_bridge import build_runtime_tools
-from .builtin import TaskBoard, build_builtin_definitions
+from .builtin import TaskBoard, TodoStore, build_builtin_definitions
 from .discovery import ToolDiscovery
 from .dispatcher import ToolDispatcher
 from .hooks import HookManager
@@ -32,6 +32,7 @@ class ToolRuntime:
     shell: object | None = None
     rule_store: object | None = None
     task_board: TaskBoard | None = None
+    todo_store: TodoStore | None = None
     _tools: list | None = field(default=None, repr=False)
 
     # ---------------------------------------------------------- 视图
@@ -137,6 +138,7 @@ def build_default_runtime(
     register_builtins: bool = True,
     workspace_manager=None,
     shell_runtime=None,
+    tool_profile: str | None = None,
 ) -> ToolRuntime:
     from shell_runtime import getShellRuntime
 
@@ -151,12 +153,15 @@ def build_default_runtime(
     shell_enabled = bool(getattr(getattr(shell, "config", None), "enabled", True))
     hooks = HookManager()
     task_board = TaskBoard()
+    todo_store = TodoStore()
     if register_builtins:
         for definition in build_builtin_definitions(
             permissions,
             shell if shell_enabled else None,
             hooks,
             task_board,
+            tool_profile,
+            todo_store,
         ):
             if definition.name not in registry:
                 registry.register(definition)
@@ -191,4 +196,5 @@ def build_default_runtime(
         shell=shell,
         rule_store=rule_store,
         task_board=task_board,
+        todo_store=todo_store,
     )
