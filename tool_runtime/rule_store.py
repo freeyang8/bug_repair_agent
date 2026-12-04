@@ -38,7 +38,18 @@ from .permissions import PermissionManager, PermissionRule
 RULE_SOURCES = ("user", "project", "local", "cli", "session")
 
 # 内置工具的规范名与别名。未知工具的规则保留，不丢：工具将来可能出现。
-CANONICAL_TOOLS = ("Read", "Write", "Edit", "Bash", "TaskOutput", "TaskStop")
+CANONICAL_TOOLS = (
+    "Read",
+    "Write",
+    "Edit",
+    "Bash",
+    "TaskOutput",
+    "TaskStop",
+    "TaskCreate",
+    "TaskList",
+    "TaskGet",
+    "TaskUpdate",
+)
 DEFAULT_TOOL_ALIASES = {
     "shell": "Bash",
     "killshell": "TaskStop",

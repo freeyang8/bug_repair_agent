@@ -109,7 +109,18 @@ def test_search_limit(tmp_path):
 def test_expose_all_tools_within_budget(tmp_path):
     runtime = _runtime(tmp_path)
     exposure = runtime.expose()
-    assert exposure.names == ["Read", "Write", "Edit", "Bash", "TaskOutput", "TaskStop"]
+    assert exposure.names == [
+        "Read",
+        "Write",
+        "Edit",
+        "Bash",
+        "TaskOutput",
+        "TaskStop",
+        "TaskCreate",
+        "TaskGet",
+        "TaskList",
+        "TaskUpdate",
+    ]
     assert exposure.skipped == []
     assert exposure.chars <= exposure.budget_chars
 
@@ -118,7 +129,7 @@ def test_expose_respects_budget(tmp_path):
     runtime = _runtime(tmp_path)
     exposure = runtime.expose(budget_chars=10)
     assert len(exposure.definitions) == 1  # 至少暴露一个，其余进 skipped
-    assert len(exposure.skipped) == 5
+    assert len(exposure.skipped) == 9
 
 
 def test_expose_skips_disabled(tmp_path):
