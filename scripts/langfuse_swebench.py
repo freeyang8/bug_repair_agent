@@ -565,6 +565,8 @@ def _grade(args) -> int:
         ]
         print("[swebench] 官方判分：" + " ".join(cmd), flush=True)
         harness_env = os.environ.copy()
+        # Windows 默认按 GBK 读文件；官方 harness 读 UTF-8 的 predictions 会解码失败
+        harness_env["PYTHONUTF8"] = "1"
         site_dir = ROOT / "evaluation" / "swebench_site"
         harness_env["PYTHONPATH"] = str(site_dir) + (
             os.pathsep + harness_env["PYTHONPATH"] if harness_env.get("PYTHONPATH") else ""
