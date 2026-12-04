@@ -163,6 +163,29 @@ def _touched_files(patch: str) -> tuple[list[str], list[str]]:
     return files, sorted(set(test_files))
 
 
+def _capture_partial_patch(record: dict, repo: Path, run_dir: Path) -> str:
+    """agent 异常退出时保留工作区 diff；提取失败不影响本批其他实例。"""
+    try:
+        patch = extractPatch(repo)
+    except Exception as exc:  # noqa: BLE001
+        record["patch_error"] = f"{type(exc).__name__}: {exc}"[:300]
+        return ""
+    if not patch.strip():
+        return ""
+    patch_path = run_dir / f"{safeId(record['instance_id'])}.patch"
+    patch_path.write_text(patch, encoding="utf-8")
+    files, test_files = _touched_files(patch)
+    record.update(
+        {
+            "patch": patch,
+            "patch_path": str(patch_path),
+            "files_touched": files,
+            "test_files_touched": test_files,
+        }
+    )
+    return patch
+
+
 # ---------------------------------------------------------------- Langfuse
 
 
@@ -380,6 +403,10 @@ def _generate(args) -> int:
                         "traceback": traceback.format_exc()[-1500:],
                     }
                 )
+                if repo_abs.exists():
+                    patch = _capture_partial_patch(record, repo_abs, run_dir)
+                    if patch.strip():
+                        record["patch_from_failure"] = True
             finally:
                 record["duration_ms"] = int((time.perf_counter() - started) * 1000)
                 if client is not None:

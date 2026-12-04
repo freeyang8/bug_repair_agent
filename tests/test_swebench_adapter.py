@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "evaluation"))
@@ -133,3 +134,85 @@ def test_touched_files_detects_tests():
     files, test_files = runner._touched_files(patch)
     assert files == ["requests/models.py", "tests/test_requests.py"]
     assert test_files == ["tests/test_requests.py"]
+
+
+def test_generate_captures_partial_patch_when_agent_raises(tmp_path, monkeypatch):
+    """agent 抛异常时，工作区已有改动也必须进 patch 和 predictions。"""
+    runner = _load_runner()
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
+    monkeypatch.setattr(runner, "OUT_DIR", tmp_path / "out")
+    monkeypatch.setattr(runner, "WORKSPACE_ROOT", tmp_path / "ws")
+    monkeypatch.setattr(runner, "_add_python_rule", lambda: None)
+    monkeypatch.setattr(runner, "_remove_python_rule", lambda rule: None)
+
+    instance = {
+        "instance_id": "mwaskom__seaborn-2848",
+        "repo": "mwaskom/seaborn",
+        "base_commit": "abc123",
+        "image": None,
+        "problem_statement": "test issue",
+        "patch": "SECRET_GOLD_PATCH",
+    }
+    monkeypatch.setattr(runner, "loadInstances", lambda *a, **k: [instance])
+
+    def fake_prepare(instance, dest, proxy=None):
+        repo = Path(dest)
+        repo.mkdir(parents=True)
+        target = repo / "example.py"
+        target.write_text("VALUE = 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "add", "example.py"], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+            check=True,
+        )
+        target.write_text("VALUE = 2\n", encoding="utf-8")
+        return repo
+
+    monkeypatch.setattr(runner, "prepareRepo", fake_prepare)
+
+    def fake_run_agent(*args, **kwargs):
+        raise RuntimeError("GraphRecursionError: Recursion limit of 120 reached")
+
+    monkeypatch.setattr(runner, "_run_agent", fake_run_agent)
+
+    args = SimpleNamespace(
+        run_id="partial",
+        release="test",
+        instance_ids=[instance["instance_id"]],
+        repo=None,
+        limit=None,
+        no_langfuse=True,
+        proxy=None,
+        recursion_limit=120,
+        keep_workspace=True,
+        resume=False,
+    )
+    assert runner._generate(args) == 1
+
+    run_dir = tmp_path / "out" / "partial"
+    record = json.loads((run_dir / "generation.json").read_text(encoding="utf-8"))["records"][0]
+    assert record["ok"] is False
+    assert "Recursion limit" in record["error"]
+    assert record.get("patch_from_failure") is True
+    assert "-VALUE = 1" in record["patch"]
+    assert "+VALUE = 2" in record["patch"]
+    assert (run_dir / f"{record['instance_id']}.patch").read_text(encoding="utf-8").strip()
+
+    prediction = json.loads(
+        (run_dir / "predictions.jsonl").read_text(encoding="utf-8").strip()
+    )
+    assert "+VALUE = 2" in prediction["model_patch"]
+    assert "SECRET_GOLD_PATCH" not in json.dumps(record)
