@@ -137,6 +137,28 @@ def scrubEnv(base: dict | None = None) -> dict:
     return env
 
 
+def shellEnv(sandbox: SandboxPolicy | None = None) -> dict:
+    """子进程环境：脱敏；沙箱下把 TEMP/TMP 指到可写的 scratch 目录。
+
+    pytest / 测试框架会往系统临时目录写文件；沙箱以 srt-sandbox 身份运行时
+    对用户 profile 下的 Temp 没有写权限，必须换到 allowWrite 内的目录。
+    """
+    env = scrubEnv()
+    scratch = getattr(sandbox, "scratch_dir", None) if sandbox is not None else None
+    if not scratch:
+        return env
+    temp_dir = Path(scratch) / "tmp"
+    try:
+        temp_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return env
+    value = str(temp_dir)
+    env["TMP"] = value
+    env["TEMP"] = value
+    env["TMPDIR"] = value
+    return env
+
+
 # ---------------------------------------------------------------- 命令包装
 
 
@@ -214,7 +236,7 @@ def spawn(
 
     kwargs: dict = {
         "cwd": str(cwd),
-        "env": scrubEnv(),
+        "env": shellEnv(sandbox),
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,

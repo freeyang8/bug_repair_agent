@@ -3,9 +3,10 @@ import os
 
 import pytest
 
-from shell_runtime import ShellConfig, capabilities, discoverShell, scrubEnv
+from shell_runtime import ShellConfig, capabilities, discoverShell, scrubEnv, shellEnv
 from shell_runtime.manager import ShellRuntime
 from shell_runtime.process import buildCommand, pidAlive
+from shell_runtime.sandbox import SandboxPolicy
 
 SHELL = discoverShell()
 requires_shell = pytest.mark.skipif(SHELL is None, reason="本机没有可用的 bash")
@@ -25,6 +26,20 @@ def test_scrub_env_removes_secrets_and_agent_state(monkeypatch):
     assert not [key for key in env if key.startswith("BUG_REPAIR_AGENT_")]
     assert env["GIT_PAGER"] == "cat"
     assert env["PYTHONIOENCODING"] == "utf-8"
+
+
+def test_sandbox_env_points_temp_to_writable_scratch(tmp_path):
+    scratch = tmp_path / "scratch"
+    env = shellEnv(SandboxPolicy(scratch_dir=str(scratch)))
+    temp = scratch / "tmp"
+    assert temp.is_dir()
+    assert env["TMP"] == env["TEMP"] == env["TMPDIR"] == str(temp)
+
+
+def test_sandbox_env_without_scratch_keeps_default_temp(monkeypatch):
+    monkeypatch.setenv("TEMP", "C:/original-temp")
+    env = shellEnv(None)
+    assert env["TEMP"] == "C:/original-temp"
 
 
 def test_build_command_appends_sentinel():

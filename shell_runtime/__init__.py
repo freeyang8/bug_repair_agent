@@ -19,7 +19,7 @@ from .classify import CommandAnalysis, classify, extractPaths, isReadOnlyTestRun
 from .config import ShellConfig
 from .manager import RunOutcome, ShellRuntime
 from .output import OutputBuffer, decodeOutput, formatResult, stripAnsi
-from .process import capabilities, discoverShell, pidAlive, scrubEnv
+from .process import capabilities, discoverShell, pidAlive, scrubEnv, shellEnv
 from .sandbox import (
     SANDBOX_MODES,
     SandboxConfig,
@@ -74,6 +74,7 @@ __all__ = [
     "resetForTests",
     "scrubEnv",
     "setShellRuntime",
+    "shellEnv",
     "splitSegments",
     "stripAnsi",
 ]
