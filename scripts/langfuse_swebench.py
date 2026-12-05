@@ -135,6 +135,29 @@ def _remove_python_rule(rules) -> None:
     except Exception as exc:  # noqa: BLE001
         print(f"[swebench] 移除 python 放行规则失败：{type(exc).__name__}: {exc}", file=sys.stderr)
 
+def _prependPythonPath(directory: str | None) -> str | None:
+    """把解释器目录放到 PATH 最前面，返回旧 PATH 供还原。
+
+    沙箱里的 `python` / `pytest` 都从 PATH 解析；不指定目录时行为完全不变。
+    放行命令只解决了"能不能跑"，解释器里还得真的有 pytest —— 否则 agent 拿到的是
+    `No module named pytest`，白跑一趟。
+    """
+    if not directory:
+        return None
+    target = Path(directory).expanduser()
+    if not target.is_dir():
+        print(f"[swebench] 解释器目录不存在，忽略：{target}", file=sys.stderr)
+        return None
+    old = os.environ.get("PATH", "")
+    os.environ["PATH"] = str(target) + (os.pathsep + old if old else "")
+    print(f"[swebench] PATH 前置解释器目录：{target}", flush=True)
+    return old
+
+
+def _restorePythonPath(old: str | None) -> None:
+    if old is not None:
+        os.environ["PATH"] = old
+
 OUT_DIR = ROOT / ".metrics" / "swebench"
 WORKSPACE_ROOT = ROOT / "eval_workspace" / "swebench"
 IMAGE_MIRROR = "hub.rat.dev"
@@ -319,6 +342,7 @@ def _generate(args) -> int:
         return 2
 
     allow_rules = _add_python_rule()
+    old_path = _prependPythonPath(getattr(args, "python_dir", None))
     records: list[dict] = existing_records
     try:
         for instance in instances:
@@ -468,6 +492,7 @@ def _generate(args) -> int:
             )
     finally:
         _remove_python_rule(allow_rules)
+        _restorePythonPath(old_path)
         if client is not None:
             try:
                 client.flush()
@@ -736,6 +761,11 @@ def main(argv=None) -> int:
     gen.add_argument("--release", default=None)
     gen.add_argument("--proxy", default=os.environ.get("LANGFUSE_PROXY") or os.environ.get("HTTPS_PROXY"))
     gen.add_argument("--recursion-limit", type=int, default=80)
+    gen.add_argument(
+        "--python-dir",
+        default=os.environ.get("BUG_REPAIR_AGENT_EVAL_PYTHON_DIR"),
+        help="把该目录放到 PATH 最前，让沙箱里的 python/pytest 指向带 pytest 的解释器",
+    )
     gen.add_argument("--no-langfuse", action="store_true")
     gen.add_argument("--keep-workspace", action="store_true")
     gen.add_argument("--resume", action="store_true", help="保留已有 trace_map，只补跑指定 instance")

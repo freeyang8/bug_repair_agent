@@ -216,3 +216,47 @@ def test_generate_captures_partial_patch_when_agent_raises(tmp_path, monkeypatch
     )
     assert "+VALUE = 2" in prediction["model_patch"]
     assert "SECRET_GOLD_PATCH" not in json.dumps(record)
+
+
+# ---------------------------------------------------------------- 评测白名单
+
+
+def test_eval_allowlist_lets_read_only_tests_run(tmp_path):
+    """评测里没有审批通道：只读测试必须落到 allow，否则 ask 等于拒绝。"""
+    from tool_runtime.permissions import PermissionManager, PermissionRule
+    from tool_runtime.types import ToolContext
+
+    runner = _load_runner()
+    rules = [PermissionRule("allow", tool, pattern) for tool, pattern in runner.EVAL_ALLOW_RULES]
+    context = ToolContext(cwd=tmp_path, permission_mode="acceptEdits")
+    (tmp_path / "tests").mkdir()
+
+    manager = PermissionManager(rules=rules, test_runs_read_only=True)
+    for command in (
+        "python -m pytest tests/test_x.py",
+        "cd tests && python -m pytest test_x.py",
+        "pytest tests/test_x.py -q 2>&1 | tail -20",
+    ):
+        assert manager.check_command("Bash", (), command, context).allowed, command
+
+    # 开关没打开时，cd 链式写法仍然要审批（说明开关是真的在起作用）
+    plain = PermissionManager(rules=rules)
+    assert plain.check_command(
+        "Bash", (), "cd tests && python -m pytest test_x.py", context
+    ).needs_approval
+
+
+def test_prepend_python_path_is_restorable(tmp_path, monkeypatch):
+    runner = _load_runner()
+    monkeypatch.setenv("PATH", "C:/existing")
+
+    assert runner._prependPythonPath(None) is None
+    assert runner._prependPythonPath(str(tmp_path / "missing")) is None
+
+    old = runner._prependPythonPath(str(tmp_path))
+    assert old == "C:/existing"
+    import os
+
+    assert os.environ["PATH"].split(os.pathsep)[0] == str(tmp_path)
+    runner._restorePythonPath(old)
+    assert os.environ["PATH"] == "C:/existing"
