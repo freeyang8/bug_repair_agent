@@ -121,3 +121,73 @@ def test_empty_command_is_not_read_only():
 def test_segments_are_trimmed():
     analysis = classify("ls   &&   git status")
     assert analysis.segments == ("ls", "git status")
+
+
+# ---------------------------------------------------------------- 只读测试
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "pytest tests/test_x.py",
+        "pytest tests/test_x.py -q",
+        "pytest tests/",
+        "python -m pytest tests/test_x.py",
+        "python -m pytest tests/test_x.py::test_case -x -q",
+        "python -m pytest tests/ -k 'not slow'",
+        "python3 -m pytest tests/test_x.py",
+        "py -m pytest tests/test_x.py",
+        "python -m pytest pkg/tests/test_x.py --tb=short",
+        "cd tests && python -m pytest test_x.py",
+        "python -m pytest tests/test_x.py -q 2>&1 | tail -20",
+    ],
+)
+def test_read_only_test_runs(command):
+    """开关打开时，指向测试路径的 pytest 调用算只读。"""
+    analysis = classify(command, test_runs=True)
+    assert analysis.read_only is True, f"{command} -> {analysis.reason}"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python -m pytest tests/test_x.py",
+        "pytest tests/test_x.py -q",
+    ],
+)
+def test_test_runs_are_not_read_only_by_default(command):
+    """默认不认测试命令：真实会话里跑测试要审批。"""
+    assert classify(command).read_only is False
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python -c \"print(1)\"",
+        "python repro.py",
+        "python -m pytest",
+        "python -m pytest repro.py",
+        "python -m pytest tests/test_x.py --basetemp=/tmp/x",
+        "python -m pytest tests/test_x.py --junitxml=out.xml",
+        "python -m pytest tests/test_x.py -o addopts=--junitxml=out.xml",
+        "python -m pytest tests/test_x.py -p no:cacheprovider",
+        "python -m pytest tests/test_x.py > out.txt",
+        "python -m pytest tests/test_x.py; rm -rf x",
+        "python -m pytest tests/test_x.py && pip install x",
+        "python -m pytest tests/test_x.py &",
+    ],
+)
+def test_test_run_exceptions_stay_not_read_only(command):
+    """写文件、加载插件、串其它命令、缺测试路径，都不算只读测试。"""
+    assert classify(command, test_runs=True).read_only is False
+
+
+def test_fd_dup_is_not_a_redirect():
+    assert classify("cat a.txt 2>&1 | grep x").read_only is True
+    assert classify("pytest tests/test_x.py 2>&1", test_runs=True).read_only is True
+
+
+def test_real_redirect_next_to_fd_dup_is_still_forbidden():
+    analysis = classify("ls 2>&1 > out.txt")
+    assert analysis.read_only is False
+    assert analysis.forbidden == "redirect"

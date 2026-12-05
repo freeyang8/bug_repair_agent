@@ -375,10 +375,16 @@ def build_shell_definitions(
         output_schema=lambda: BASH_OUTPUT_SCHEMA,
         is_enabled=lambda context: True,
         is_read_only=lambda payload=None: bool(
-            classify(str((payload or {}).get("command") or "")).read_only
+            classify(
+                str((payload or {}).get("command") or ""),
+                test_runs=permissions.test_runs_read_only,
+            ).read_only
         ),
         is_concurrency_safe=lambda payload=None: bool(
-            classify(str((payload or {}).get("command") or "")).read_only
+            classify(
+                str((payload or {}).get("command") or ""),
+                test_runs=permissions.test_runs_read_only,
+            ).read_only
         ),
         max_result_size_chars=max_chars,
         backgrounding="self",
