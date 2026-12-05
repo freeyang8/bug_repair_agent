@@ -167,7 +167,16 @@ _locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
 
 
 def _config(session_id: str) -> dict:
-    return {"configurable": {"thread_id": session_id}}
+    cfg = {"configurable": {"thread_id": session_id}}
+    raw = (os.environ.get("BUG_REPAIR_AGENT_MAX_TURNS") or "100").strip()
+    try:
+        max_turns = max(0, int(raw))
+    except ValueError:
+        max_turns = 100
+    if max_turns:
+        # 每个 turn 至少 thought + tools 两步；给 Stop hook 重入留余量
+        cfg["recursion_limit"] = max(25, max_turns * 2 + 10)
+    return cfg
 
 
 def _ensure_restored(session_id: str) -> None:

@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import threading
 
-from .classify import CommandAnalysis, classify, extractPaths, splitSegments
+from .classify import CommandAnalysis, classify, extractPaths, isReadOnlyTestRun, splitSegments
 from .config import ShellConfig
 from .manager import RunOutcome, ShellRuntime
 from .output import OutputBuffer, decodeOutput, formatResult, stripAnsi
@@ -69,6 +69,7 @@ __all__ = [
     "extractPaths",
     "formatResult",
     "getShellRuntime",
+    "isReadOnlyTestRun",
     "pidAlive",
     "resetForTests",
     "scrubEnv",

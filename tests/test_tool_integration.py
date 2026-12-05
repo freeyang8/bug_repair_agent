@@ -68,7 +68,18 @@ def test_write_then_read_full_chain(tmp_path):
     assert "hello" in str(tool_messages[1].content)
 
     assert result["messages"][-1].content == "done"
-    assert set(model.bound) == {"Read", "Write", "Edit", "Bash", "TaskOutput", "TaskStop"}
+    assert set(model.bound) == {
+        "Read",
+        "Write",
+        "Edit",
+        "Bash",
+        "TaskOutput",
+        "TaskStop",
+        "TaskCreate",
+        "TaskList",
+        "TaskGet",
+        "TaskUpdate",
+    }
     assert [record.name for record in runtime.dispatcher.records] == ["Write", "Read"]
     # 第三次调用时模型已经看到两条工具结果
     assert [m.type for m in model.seen[-1]].count("tool") == 2
@@ -138,6 +149,30 @@ def test_unknown_tool_is_reported(tmp_path):
 def test_agent_loop_uses_runtime_tools():
     import agent_loop
 
-    assert [tool.name for tool in agent_loop.TOOLS] == ["Read", "Write", "Edit", "Bash", "TaskOutput", "TaskStop"]
-    assert agent_loop.TOOL_RUNTIME.registry.names() == ["Read", "Write", "Edit", "Bash", "TaskOutput", "TaskStop"]
-    assert agent_loop.TOOL_RUNTIME.describe()["exposed"] == ["Read", "Write", "Edit", "Bash", "TaskOutput", "TaskStop"]
+    expected = [
+        "Read",
+        "Write",
+        "Edit",
+        "Bash",
+        "TaskOutput",
+        "TaskStop",
+        "TaskCreate",
+        "TaskList",
+        "TaskGet",
+        "TaskUpdate",
+    ]
+    exposed = [
+        "Read",
+        "Write",
+        "Edit",
+        "Bash",
+        "TaskOutput",
+        "TaskStop",
+        "TaskCreate",
+        "TaskGet",
+        "TaskList",
+        "TaskUpdate",
+    ]
+    assert [tool.name for tool in agent_loop.TOOLS] == expected
+    assert agent_loop.TOOL_RUNTIME.registry.names() == expected
+    assert agent_loop.TOOL_RUNTIME.describe()["exposed"] == exposed

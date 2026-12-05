@@ -441,6 +441,8 @@ class WorkspaceManager:
             lines.append("当前设置禁止读取工作目录之外的文件。")
         if ctx.permissions.block_writes_outside_working_directories:
             lines.append("当前设置禁止写入工作目录之外的文件。")
+        if ctx.permissions.mode == "plan":
+            lines.append("当前处于 plan 模式：不要修改文件；先输出计划，等待用户确认后再执行。")
         trust_note = {
             "trusted": "项目可信，项目级配置已被采纳。",
             "untrusted": "项目不可信，项目级配置与 Hooks 不会被采纳。",

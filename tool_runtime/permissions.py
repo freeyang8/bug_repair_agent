@@ -107,11 +107,15 @@ class PermissionManager:
         block_writes_outside: bool = False,
         sensitive_patterns: Iterable[str] | None = None,
         content_policies: Iterable[Callable] = (),
+        test_runs_read_only: bool = False,
     ) -> None:
         if mode not in PERMISSION_MODES:
             raise ValueError(f"unknown permission mode: {mode!r}")
         self.rules = [self._coerce(rule) for rule in rules]
         self.mode = mode
+        # 只读测试（`pytest tests/...` / `python -m pytest tests/...`）是否免审批。
+        # 默认关闭：真实会话里有审批通道，跑测试仍然要问；评测（无审批通道）才打开。
+        self.test_runs_read_only = bool(test_runs_read_only)
         self.restricted = bool(restricted)
         self.block_reads_outside = bool(block_reads_outside)
         self.block_writes_outside = bool(block_writes_outside)
@@ -442,10 +446,13 @@ class PermissionManager:
         顺序：deny 规则（整条）→ 敏感路径参数 → plan 模式 → ask 规则（整条）→
         allow 规则（只匹配首个控制运算符前的片段，且剩余必须只读）→ bypass →
         只读放行 → ask。
+
+        `test_runs_read_only` 打开时，「只读测试」（`pytest tests/...`、
+        `python -m pytest tests/...`）也计入只读，见 `shell_runtime.classify`。
         """
         from shell_runtime import classify
 
-        analysis = classify(command, context.cwd)
+        analysis = classify(command, context.cwd, test_runs=self.test_runs_read_only)
         roots = context.roots()
         decision_reason = analysis.reason
 
@@ -519,7 +526,10 @@ class PermissionManager:
         allow_rule = self._match_command_rule("allow", name, aliases, analysis.head, context.session_id)
         if allow_rule is not None and analysis.forbidden is None:
             tail = analysis.segments[1:]
-            if all(classify(item, context.cwd).read_only for item in tail):
+            if all(
+                classify(item, context.cwd, test_runs=self.test_runs_read_only).read_only
+                for item in tail
+            ):
                 return finish(PermissionResult.allow(reason="allow_rule"))
 
         if context.permission_mode == "bypassPermissions":

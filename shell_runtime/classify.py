@@ -28,6 +28,61 @@ _NEVER_READ_ONLY = frozenset({"env", "printenv", "set", "export", "declare", "ty
 _FIND_FORBIDDEN = ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf")
 _SORT_FORBIDDEN = ("-o", "--output")
 
+# ---------------------------------------------------------------- 只读测试
+#
+# 唯一的一类"跑代码但仍按只读处理"的命令：`pytest <测试路径>` 与
+# `python -m pytest <测试路径>`。它必须显式开关（classify(..., test_runs=True)），
+# 默认关闭——真实会话里跑测试仍然走审批，只有评测这种没有审批通道的场景才打开。
+#
+# 收窄条件（缺一不可）：
+#   1. 入口只能是 pytest 本身，或 `python -m pytest`；
+#   2. 至少有一个位置参数指向测试路径（`tests/`、`test_*.py`、`*_test.py`）；
+#   3. 不出现会写文件或加载任意插件的参数（`--basetemp`、`-o`、`-p` …）。
+_TEST_ENTRYPOINTS = frozenset({"pytest"})
+_TEST_LAUNCHERS = frozenset({"python", "python3", "py"})
+_PYTEST_WRITE_FLAGS = (
+    "--basetemp",
+    "--junitxml",
+    "--junit-xml",
+    "--html",
+    "--cov-report",
+    "--result-log",
+    "--pastebin",
+    "--log-file",
+    "--override-ini",
+    "--plugin",
+    "-o",
+    "-p",
+)
+# 这些参数后面跟一个值，值不是测试路径，不能拿去做路径判定
+_PYTEST_VALUE_FLAGS = frozenset(
+    {
+        "-k",
+        "-m",
+        "-r",
+        "-W",
+        "-n",
+        "-c",
+        "--tb",
+        "--maxfail",
+        "--durations",
+        "--timeout",
+        "--rootdir",
+        "--ignore",
+        "--ignore-glob",
+        "--deselect",
+        "--color",
+        "--log-level",
+        "--capture",
+        "--import-mode",
+        "--cov",
+        "--cov-report",
+    }
+)
+
+# `cmd 2>&1` / `cmd 1>&2` 只是把 stderr 并到 stdout，不落盘，不算重定向
+_FD_DUP_RE = re.compile(r"(^|\s)[12]>&[12](?=\s|$)")
+
 _GIT_READ_ONLY = frozenset(
     """
     status log diff show rev-parse rev-list ls-files show-ref describe blame cat-file whatchanged
@@ -173,6 +228,55 @@ def _strip_quotes(token: str) -> str:
     return token.strip().strip("'\"")
 
 
+def _stripFdDup(command: str) -> str:
+    """去掉 `2>&1` / `1>&2` 这类 fd 复制，避免被当成重定向。"""
+    return _FD_DUP_RE.sub(r"\1", str(command or ""))
+
+
+def _isTestPath(value: str) -> bool:
+    text = _strip_quotes(value).replace("\\", "/")
+    if "::" in text:
+        text = text.split("::", 1)[0]
+    base = text.rsplit("/", 1)[-1]
+    return (
+        "tests/" in text
+        or text.startswith("tests")
+        or base.startswith("test_")
+        or base.endswith("_test.py")
+    )
+
+
+def isReadOnlyTestRun(segment: str) -> bool:
+    """`pytest <测试路径>` / `python -m pytest <测试路径>` 且没有写文件类参数。"""
+    tokens = [_strip_quotes(item) for item in _tokens(segment)]
+    if not tokens:
+        return False
+    head = Path(tokens[0]).name.lower()
+    if head.endswith(".exe"):
+        head = head[:-4]
+    if head in _TEST_ENTRYPOINTS:
+        rest = tokens[1:]
+    elif head in _TEST_LAUNCHERS and tokens[1:3] == ["-m", "pytest"]:
+        rest = tokens[3:]
+    else:
+        return False
+
+    test_paths = 0
+    index = 0
+    while index < len(rest):
+        token = rest[index]
+        if token.startswith("-"):
+            if any(token == flag or token.startswith(flag + "=") for flag in _PYTEST_WRITE_FLAGS):
+                return False
+            index += 2 if token in _PYTEST_VALUE_FLAGS else 1
+            continue
+        if not _isTestPath(token):
+            return False
+        test_paths += 1
+        index += 1
+    return test_paths > 0
+
+
 # ---------------------------------------------------------------- 只读判定
 
 
@@ -197,13 +301,15 @@ def _git_read_only(tokens: list[str]) -> tuple[bool, str]:
     return False, f"git_{sub}"
 
 
-def _segment_read_only(segment: str) -> tuple[bool, str]:
+def _segment_read_only(segment: str, *, test_runs: bool = False) -> tuple[bool, str]:
     tokens = _tokens(segment)
     if not tokens:
         return False, "empty"
     # 允许前置的 VAR=value 前缀，但它会改变环境，按非只读处理更安全
     if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[0]):
         return False, "env_assignment"
+    if test_runs and isReadOnlyTestRun(segment):
+        return True, "read_only_test"
     cmd = Path(_strip_quotes(tokens[0])).name.lower()
     if cmd.endswith(".exe"):
         cmd = cmd[:-4]
@@ -247,13 +353,18 @@ def extractPaths(segments: list[str], cwd: str | os.PathLike | None = None) -> t
     return tuple(found)
 
 
-def classify(command: str, cwd: str | os.PathLike | None = None) -> CommandAnalysis:
-    """唯一的分类入口：结构检查 → 逐段只读判定 → 路径提取。"""
+def classify(
+    command: str, cwd: str | os.PathLike | None = None, *, test_runs: bool = False
+) -> CommandAnalysis:
+    """唯一的分类入口：结构检查 → 逐段只读判定 → 路径提取。
+
+    `test_runs=True` 时把「只读测试」也算作只读（默认关闭，见上方说明）。
+    """
     text = str(command or "").strip()
     if not text:
         return CommandAnalysis(command=text, read_only=False, reason="empty_command")
 
-    segments, forbidden, cds = splitSegments(text)
+    segments, forbidden, cds = splitSegments(_stripFdDup(text))
     head = segments[0] if segments else text
     paths = extractPaths(segments, cwd)
 
@@ -270,7 +381,7 @@ def classify(command: str, cwd: str | os.PathLike | None = None) -> CommandAnaly
         )
 
     for segment in segments:
-        ok, reason = _segment_read_only(segment)
+        ok, reason = _segment_read_only(segment, test_runs=test_runs)
         if not ok:
             return CommandAnalysis(
                 command=text,

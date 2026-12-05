@@ -30,6 +30,21 @@ class PostToolUseOutcome:
     additional_context: list[str] = field(default_factory=list)
     system_message: str | None = None
     updated_output: str | None = None
+    blocking_error: str | None = None
+    errors: list[str] = field(default_factory=list)
+
+
+@dataclass
+class TaskCompletedOutcome:
+    blocked: bool = False
+    message: str = ""
+    errors: list[str] = field(default_factory=list)
+
+
+@dataclass
+class StopHookOutcome:
+    blocked: bool = False
+    reason: str = ""
     errors: list[str] = field(default_factory=list)
 
 
@@ -61,6 +76,8 @@ class HookManager:
         self._post_batch: list[Callable] = []
         self._permission_request: list[tuple[Callable, int, str]] = []
         self._permission_denied: list[tuple[Callable, int, str]] = []
+        self._task_completed: list[tuple[Callable, int, str]] = []
+        self._stop: list[tuple[Callable, int, str]] = []
 
     # ---------------------------------------------------------- 注册
 
@@ -94,6 +111,18 @@ class HookManager:
     ) -> None:
         self._addPolicy(self._permission_denied, fn, timeout_ms, on_error)
 
+    def register_task_completed(
+        self, fn: Callable, *, timeout_ms: int = 5_000, on_error: str = "block"
+    ) -> None:
+        """TaskUpdate(completed) 之前的门禁；返回 blockingError 时状态不写入。"""
+        self._addPolicy(self._task_completed, fn, timeout_ms, on_error)
+
+    def register_stop(
+        self, fn: Callable, *, timeout_ms: int = 5_000, on_error: str = "log"
+    ) -> None:
+        """turn 结束时的 Stop hook；返回 decision="block" 时继续同一轮。"""
+        self._addPolicy(self._stop, fn, timeout_ms, on_error)
+
     def _add(self, bucket: list, fn: Callable) -> None:
         if not callable(fn):
             raise TypeError("hook must be callable")
@@ -116,6 +145,8 @@ class HookManager:
             self._post_batch.clear()
             self._permission_request.clear()
             self._permission_denied.clear()
+            self._task_completed.clear()
+            self._stop.clear()
 
     def counts(self) -> dict:
         with self._lock:
@@ -126,6 +157,8 @@ class HookManager:
                 "post_tool_batch": len(self._post_batch),
                 "permission_request": len(self._permission_request),
                 "permission_denied": len(self._permission_denied),
+                "task_completed": len(self._task_completed),
+                "stop": len(self._stop),
             }
 
     def has_permission_request(self) -> bool:
@@ -201,6 +234,7 @@ class HookManager:
             "is_error": result.is_error,
             "result": result.data,
             "session_id": context.session_id,
+            "cwd": str(context.cwd),
         }
         outcome = PostToolUseOutcome()
         with self._lock:
@@ -220,6 +254,7 @@ class HookManager:
                     additional_context=list(raw.get("additional_context") or []),
                     system_message=raw.get("system_message"),
                     updated_output=raw.get("updated_output"),
+                    blocking_error=raw.get("blocking_error") or raw.get("blockingError"),
                 )
             else:
                 continue
@@ -228,6 +263,8 @@ class HookManager:
                 outcome.system_message = data.system_message
             if data.updated_output is not None:
                 outcome.updated_output = data.updated_output
+            if data.blocking_error:
+                outcome.blocking_error = data.blocking_error
         return outcome
 
     def run_post_tool_use_failure(
@@ -281,6 +318,65 @@ class HookManager:
                 outcome.additional_context.extend(raw.get("additional_context") or [])
                 if raw.get("system_message"):
                     outcome.system_message = raw["system_message"]
+        return outcome
+
+    # ---------------------------------------------------------- 任务 / Stop 钩子
+
+    def run_task_completed(self, task: dict, *, session_id: str) -> TaskCompletedOutcome:
+        """TaskUpdate(completed) 前的门禁；任何一个 hook 返回 blockingError 都阻止写入。"""
+        payload = {
+            "hook": "TaskCompleted",
+            "task": dict(task),
+            "session_id": session_id,
+        }
+        outcome = TaskCompletedOutcome()
+        with self._lock:
+            hooks = list(self._task_completed)
+        for hook, timeout_ms, on_error in hooks:
+            ok, raw, error, _timed_out = _callWithTimeout(hook, dict(payload), timeout_ms)
+            if not ok:
+                outcome.errors.append(error)
+                if on_error == "block":
+                    return TaskCompletedOutcome(
+                        blocked=True,
+                        message=f"TaskCompleted hook failed or timed out: {error}",
+                        errors=list(outcome.errors),
+                    )
+                continue
+            blocked, message = _taskCompletedDecision(raw)
+            if blocked:
+                return TaskCompletedOutcome(
+                    blocked=True,
+                    message=message or "Task completion blocked by TaskCompleted hook.",
+                    errors=list(outcome.errors),
+                )
+        return outcome
+
+    def run_stop(self, payload: dict) -> StopHookOutcome:
+        """turn 结束钩子；返回 decision="block" 时由调用方继续同一轮。"""
+        data = dict(payload or {})
+        data.setdefault("hook", "Stop")
+        outcome = StopHookOutcome()
+        with self._lock:
+            hooks = list(self._stop)
+        for hook, timeout_ms, on_error in hooks:
+            ok, raw, error, _timed_out = _callWithTimeout(hook, dict(data), timeout_ms)
+            if not ok:
+                outcome.errors.append(error)
+                if on_error == "block":
+                    return StopHookOutcome(
+                        blocked=True,
+                        reason=f"Stop hook failed or timed out: {error}",
+                        errors=list(outcome.errors),
+                    )
+                continue
+            blocked, reason = _stopDecision(raw)
+            if blocked:
+                return StopHookOutcome(
+                    blocked=True,
+                    reason=reason or "Turn blocked by Stop hook.",
+                    errors=list(outcome.errors),
+                )
         return outcome
 
     # ---------------------------------------------------------- 权限钩子
@@ -389,6 +485,34 @@ def _callWithTimeout(fn: Callable, payload: dict, timeout_ms: int):
     if "error" in box:
         return False, None, str(box["error"]), False
     return True, box.get("value"), "", False
+
+
+def _taskCompletedDecision(raw) -> tuple[bool, str]:
+    if isinstance(raw, TaskCompletedOutcome):
+        return raw.blocked, raw.message
+    if isinstance(raw, dict):
+        blocking = raw.get("blockingError") or raw.get("blocking_error")
+        if blocking:
+            return True, str(blocking)
+        if str(raw.get("decision") or "").lower() == "block":
+            return True, str(raw.get("reason") or raw.get("message") or "")
+        if raw.get("blocked"):
+            return True, str(raw.get("message") or "")
+    return False, ""
+
+
+def _stopDecision(raw) -> tuple[bool, str]:
+    if isinstance(raw, StopHookOutcome):
+        return raw.blocked, raw.reason
+    if isinstance(raw, dict):
+        blocking = raw.get("blockingError") or raw.get("blocking_error")
+        if blocking:
+            return True, str(blocking)
+        if str(raw.get("decision") or "").lower() == "block":
+            return True, str(raw.get("reason") or raw.get("message") or "")
+        if raw.get("blocked"):
+            return True, str(raw.get("reason") or raw.get("message") or "")
+    return False, ""
 
 
 def _permissionBehavior(raw) -> tuple[str, str | None, str | None]:

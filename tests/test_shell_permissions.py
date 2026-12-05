@@ -97,3 +97,42 @@ def test_audit_records_command_decision_without_command_text(tmp_path):
     assert "command_access_decided" in text
     assert "cat .env" not in text  # 只记决定与原因，不记命令原文
     assert "sensitive_path" in text
+
+
+# ---------------------------------------------------------------- 只读测试放行
+
+
+def test_test_run_asks_by_default(tmp_path):
+    """默认关闭：跑测试和跑别的命令一样，要审批。"""
+    (tmp_path / "tests").mkdir()
+    result = check(PermissionManager(), "python -m pytest tests/test_x.py", ctx(tmp_path))
+    assert result.needs_approval
+    assert result.reason == "default_command"
+
+
+def test_test_run_allowed_when_switch_is_on(tmp_path):
+    (tmp_path / "tests").mkdir()
+    manager = PermissionManager(test_runs_read_only=True)
+    for command in (
+        "python -m pytest tests/test_x.py",
+        "cd tests && python -m pytest test_x.py",
+        "pytest tests/test_x.py -q 2>&1 | tail -20",
+    ):
+        result = check(manager, command, ctx(tmp_path))
+        assert result.allowed, command
+        assert result.reason == "read_only", command
+
+
+def test_test_run_switch_does_not_allow_writing_flags(tmp_path):
+    (tmp_path / "tests").mkdir()
+    manager = PermissionManager(test_runs_read_only=True)
+    result = check(manager, "python -m pytest tests/test_x.py --basetemp=/tmp/x", ctx(tmp_path))
+    assert result.needs_approval
+
+
+def test_test_run_switch_still_respects_roots(tmp_path):
+    (tmp_path / "tests").mkdir()
+    manager = PermissionManager(test_runs_read_only=True)
+    result = check(manager, "cd /tmp && python -m pytest tests/test_x.py", ctx(tmp_path))
+    assert result.needs_approval
+    assert result.reason == "cd_outside_roots"

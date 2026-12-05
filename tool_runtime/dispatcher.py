@@ -223,6 +223,13 @@ class ToolDispatcher:
                 raise ExecutionError(f"{definition.name}.call() must return ToolResult")
 
             post = self.hooks.run_post_tool_use(tool_use, context, result)
+            if post.blocking_error:
+                result = ToolResult.error(
+                    "post_tool_use_blocked",
+                    post.blocking_error,
+                    data=dict(result.data or {}),
+                )
+                result.meta["post_tool_use_blocked"] = True
             if post.additional_context:
                 result.meta["additional_context"] = list(post.additional_context)
 
