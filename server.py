@@ -1061,10 +1061,12 @@ def workspace_remove_writable_root(session_id: str, path: str = Query(min_length
 # ========== 工作区文件视图（只读） ==========
 @api.get("/workspace/{session_id}/files")
 def workspace_files(
+    request: Request,
     session_id: str,
     path: str | None = Query(default=None, max_length=4096),
     limit: int = Query(default=workspace.MAX_LIST_ENTRIES, ge=1, le=10000),
 ):
+    _requireLocalRequest(request)
     _ensure_restored(session_id)
     manager = _workspace_manager()
     try:
@@ -1075,10 +1077,12 @@ def workspace_files(
 
 @api.get("/workspace/{session_id}/files/tree")
 def workspace_files_tree(
+    request: Request,
     session_id: str,
     depth: int = Query(default=2, ge=0, le=8),
     limit: int = Query(default=2000, ge=1, le=10000),
 ):
+    _requireLocalRequest(request)
     _ensure_restored(session_id)
     manager = _workspace_manager()
     try:
@@ -1089,11 +1093,13 @@ def workspace_files_tree(
 
 @api.get("/workspace/{session_id}/files/read")
 def workspace_files_read(
+    request: Request,
     session_id: str,
     path: str = Query(min_length=1, max_length=4096),
     offset: int = Query(default=1, ge=1),
     limit: int = Query(default=2000, ge=1, le=10000),
 ):
+    _requireLocalRequest(request)
     _ensure_restored(session_id)
     manager = _workspace_manager()
     try:
@@ -1103,7 +1109,12 @@ def workspace_files_read(
 
 
 @api.get("/workspace/{session_id}/files/stat")
-def workspace_files_stat(session_id: str, path: str = Query(min_length=1, max_length=4096)):
+def workspace_files_stat(
+    request: Request,
+    session_id: str,
+    path: str = Query(min_length=1, max_length=4096),
+):
+    _requireLocalRequest(request)
     _ensure_restored(session_id)
     manager = _workspace_manager()
     try:
@@ -1114,12 +1125,14 @@ def workspace_files_stat(session_id: str, path: str = Query(min_length=1, max_le
 
 @api.get("/workspace/{session_id}/files/search")
 def workspace_files_search(
+    request: Request,
     session_id: str,
     query: str = Query(min_length=1, max_length=500),
     include: str | None = Query(default=None, max_length=200),
     limit: int = Query(default=workspace.MAX_SEARCH_RESULTS, ge=1, le=1000),
     case_sensitive: bool = Query(default=False),
 ):
+    _requireLocalRequest(request)
     _ensure_restored(session_id)
     manager = _workspace_manager()
     try:
@@ -1136,7 +1149,12 @@ def workspace_files_search(
 
 
 @api.get("/workspace/{session_id}/files/download")
-def workspace_files_download(session_id: str, path: str = Query(min_length=1, max_length=4096)):
+def workspace_files_download(
+    request: Request,
+    session_id: str,
+    path: str = Query(min_length=1, max_length=4096),
+):
+    _requireLocalRequest(request)
     _ensure_restored(session_id)
     manager = _workspace_manager()
     try:
