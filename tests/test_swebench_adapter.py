@@ -262,18 +262,20 @@ def test_prepend_python_path_is_restorable(tmp_path, monkeypatch):
     assert os.environ["PATH"] == "C:/existing"
 
 
-# ---------------------------------------------------------------- 克隆重试
+# ---------------------------------------------------------------- 克隆重试 / 换行符
 
 
 def test_prepare_repo_retries_transient_clone_failures(tmp_path, monkeypatch):
     instance = {"repo": "pallets/flask", "base_commit": "0123456789abcdef"}
     target = tmp_path / "repo"
     clone_calls: list[list[str]] = []
+    all_calls: list[list[str]] = []
     sleeps: list[float] = []
 
     def fake_run(cmd, *, env=None, timeout=600):
         parts = [str(part) for part in cmd]
-        if parts[1:2] == ["clone"]:
+        all_calls.append(parts)
+        if "clone" in parts:
             clone_calls.append(parts)
             if len(clone_calls) < 3:
                 return SimpleNamespace(
@@ -298,6 +300,14 @@ def test_prepare_repo_retries_transient_clone_failures(tmp_path, monkeypatch):
     assert len(clone_calls) == 3  # 第一轮两次尝试全失败，第二轮第一次成功
     assert sleeps == [adapter.CLONE_RETRY_DELAY_S]
 
+    # clone / checkout 都固定 LF，避免全局 autocrlf 把工作区写成 CRLF
+    assert clone_calls[0][:5] == ["git", "-c", "core.autocrlf=false", "-c", "core.eol=lf"]
+    configs = [call for call in all_calls if "config" in call]
+    assert any(call[-2:] == ["core.autocrlf", "false"] for call in configs)
+    assert any(call[-2:] == ["core.eol", "lf"] for call in configs)
+    checkout = next(call for call in all_calls if "checkout" in call)
+    assert "core.autocrlf=false" in checkout
+
 
 def test_prepare_repo_raises_after_all_clone_retries(tmp_path, monkeypatch):
     instance = {"repo": "pallets/flask", "base_commit": "0123456789abcdef"}
@@ -305,7 +315,7 @@ def test_prepare_repo_raises_after_all_clone_retries(tmp_path, monkeypatch):
 
     def fake_run(cmd, *, env=None, timeout=600):
         parts = [str(part) for part in cmd]
-        if parts[1:2] == ["clone"]:
+        if "clone" in parts:
             clone_calls.append(parts)
         return SimpleNamespace(
             returncode=1, stdout="", stderr="Could not resolve host: github.com"

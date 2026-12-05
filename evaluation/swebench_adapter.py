@@ -21,6 +21,11 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATASET_NAME = "SWE-bench/SWE-bench_Lite"
 DEFAULT_MODEL_NAME = "deepseek-flash-agent"
 
+# clone / checkout 一律固定 LF。本机全局 core.autocrlf=true 时，checkout 会把工作区
+# 写成 CRLF，而 diff 按字节比较，会造成整文件 hunk；repo 级 config 也让 agent 自己
+# 的 git diff 不再被换行符污染。
+GIT_LF_ARGS = ("-c", "core.autocrlf=false", "-c", "core.eol=lf")
+
 # 克隆重试：DNS/网络抖动时同一轮内的两次尝试会一起失败，分轮退避重试更稳
 CLONE_ROUNDS = 3
 CLONE_RETRY_DELAY_S = 2.0
@@ -115,8 +120,8 @@ def prepareRepo(instance: dict, dest: str | Path, proxy: str | None = None) -> P
 
     url = f"https://github.com/{instance['repo']}.git"
     attempts = [
-        (["git", "clone", "--quiet", "--filter=blob:none", url, str(target)], 180),
-        (["git", "clone", "--quiet", url, str(target)], 300),
+        (["git", *GIT_LF_ARGS, "clone", "--quiet", "--filter=blob:none", url, str(target)], 180),
+        (["git", *GIT_LF_ARGS, "clone", "--quiet", url, str(target)], 300),
     ]
     last_error = ""
     cloned = False
@@ -136,8 +141,12 @@ def prepareRepo(instance: dict, dest: str | Path, proxy: str | None = None) -> P
     if not cloned:
         raise RuntimeError(f"git clone 失败：{last_error}")
 
+    # repo 级配置：agent 自己跑 git diff/status 时也不会看到换行符噪声
+    for key, value in (("core.autocrlf", "false"), ("core.eol", "lf")):
+        _run(["git", "-C", str(target), "config", key, value], env=env, timeout=60)
+
     checkout = _run(
-        ["git", "-C", str(target), "checkout", "--quiet", instance["base_commit"]],
+        ["git", "-C", str(target), *GIT_LF_ARGS, "checkout", "--quiet", instance["base_commit"]],
         env=env,
         timeout=300,
     )
