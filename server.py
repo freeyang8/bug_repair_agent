@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 
 import agent_logging
 import compaction
+import session_runtime
 import session_store
 import token_management as tm
 import workspace
@@ -83,6 +84,7 @@ async def lifespan(_: FastAPI):
     # auto 模式：服务端有模型就默认开；不可用时 fail-closed（拒绝，不是放行）
     configureAutoClassifier(llm=agent_llm)
     _install_workspace_prompt()
+    _install_cancel_provider()
     # Token 统计：注册上下文来源与精确计数通道（本地估算零成本，精确计数按需触发）
     tm.configureTokenManagement(
         model_requested=MODEL_NAME.split(":", 1)[-1],  # "deepseek-flash"
@@ -114,6 +116,7 @@ async def lifespan(_: FastAPI):
         TOOL_RUNTIME.rule_store = None
         TOOL_RUNTIME.dispatcher.approval = None
         from agent_loop import (
+            setCancelProvider,
             setShellNotificationProvider,
             setSubagentNotificationProvider,
             setWorkspacePromptProvider,
@@ -122,6 +125,7 @@ async def lifespan(_: FastAPI):
         setWorkspacePromptProvider(None)
         setShellNotificationProvider(None)
         setSubagentNotificationProvider(None)
+        setCancelProvider(None)
         WORKSPACE = None
         WORKSPACES = None
         RULE_STORE = None
@@ -159,6 +163,19 @@ def _install_workspace_prompt() -> None:
     setWorkspacePromptProvider(_workspace_prompt)
     setShellNotificationProvider(_shell_notifications)
     setSubagentNotificationProvider(_subagent_notifications)
+
+
+def _install_cancel_provider() -> None:
+    """把"当前会话是否要求停止"接到图节点；取消检查只看本会话的运行态。"""
+    from agent_loop import setCancelProvider
+
+    def _cancel_requested() -> bool:
+        session_id = agent_logging.currentContext().session_id
+        if not session_id:
+            return False
+        return session_runtime.RUNS.cancelRequested(str(session_id))
+
+    setCancelProvider(_cancel_requested)
 
 
 def _reload_rules(session_id: str, *, strict: bool = False) -> dict:
@@ -236,6 +253,22 @@ def _config(session_id: str) -> dict:
     return cfg
 
 
+def _transcriptToolResultIds(session_id: str) -> set[str]:
+    """transcript 里已经出现过的 tool_result：用于区分"分派过"与"没开始"。"""
+    ids: set[str] = set()
+    try:
+        for entry in agent_logging.readTranscript(session_id):
+            if entry.get("type") != "tool_result":
+                continue
+            message = entry.get("message") or {}
+            tool_call_id = message.get("tool_call_id")
+            if tool_call_id:
+                ids.add(str(tool_call_id))
+    except Exception as e:  # noqa: BLE001 - 读不到 transcript 不影响恢复
+        agent_logging.logError(e, source="agent")
+    return ids
+
+
 def _ensure_restored(session_id: str) -> None:
     """进程重启后首次遇到该会话：从 JSON 恢复历史（update_state 不触发 LLM 调用）。"""
     if session_id in _restored:
@@ -255,8 +288,20 @@ def _ensure_restored(session_id: str) -> None:
         agent_logging.logError(e, source="session_store")  # 只记录，仍然向上抛（行为不变）
         raise
     if msgs:
-        agent.update_state(_config(session_id), {"messages": msgs})
-        agent_logging.recordSessionEvent(session_id, "restored", message_count=len(msgs))
+        # 崩溃/强制关闭可能在 tool_call 之后、tool_result 之前留下不完整尾部。
+        # 只在内存里补齐，让历史对模型合法；下次真正保存时再落盘。
+        repaired_msgs, repaired = session_runtime.repairDanglingToolCalls(
+            msgs, dispatched_ids=_transcriptToolResultIds(session_id)
+        )
+        if repaired:
+            agent_logging.recordSessionEvent(
+                session_id,
+                "interrupted_recovery",
+                repaired=len(repaired),
+                tool_calls=[call["name"] for call in repaired],
+            )
+        agent.update_state(_config(session_id), {"messages": repaired_msgs})
+        agent_logging.recordSessionEvent(session_id, "restored", message_count=len(repaired_msgs))
     else:
         agent_logging.recordSessionEvent(session_id, "started")
 
@@ -271,91 +316,149 @@ class CreateSessionRequest(BaseModel):
     cwd: str | None = None
 
 
-@api.post("/chat")
-def chat(
-    req: ChatRequest,
-    response: Response,
-    x_trace_id: str | None = Header(default=None, alias="X-Trace-Id"),
-):
-    _ensure_restored(req.session_id)
+def _replyText(messages) -> str:
+    """最后一条助手回复；中断时可能停在工具结果上，此时返回空字符串。"""
+    for message in reversed(list(messages or [])):
+        if getattr(message, "type", None) != "ai":
+            continue
+        content = getattr(message, "content", "")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            return "".join(
+                str(item.get("text") or "")
+                for item in content
+                if isinstance(item, dict) and item.get("type") == "text"
+            )
+        return str(content or "")
+    return ""
+
+
+def _turnPayload(message: str | None) -> dict:
+    """普通消息带一条 user；续跑用空消息，让图从现有历史继续。"""
+    if message is None:
+        return {"messages": []}
+    return {"messages": [("user", message)]}
+
+
+def _runTurn(
+    session_id: str,
+    message: str | None,
+    *,
+    x_trace_id: str | None = None,
+    resumed: bool = False,
+) -> dict:
+    """一次 turn 的唯一执行入口：/chat 与 /resume 共用同一套边界处理。"""
     context_ledger = None
     compaction_info = None
-    try:
-        with _locks[req.session_id]:  # 同一会话串行执行，防状态互相覆盖
-            # 有效工作目录失效且原始项目也缺失时，每个 turn 都拒绝（包括纯聊天）
-            if WORKSPACE is not None:
-                try:
-                    WORKSPACE.ensure_working_directory(req.session_id)
-                    _reload_rules(req.session_id)
-                except workspace.WorkspaceError as error:
-                    _raise_workspace_error(error)
-            # 每轮开始前：微压缩 → 重算 Token → 阈值处置（阻断 → 422，不调用模型）
+    with _locks[session_id]:  # 同一会话串行执行，防状态互相覆盖
+        # 有效工作目录失效且原始项目也缺失时，每个 turn 都拒绝（包括纯聊天）
+        if WORKSPACE is not None:
             try:
-                compaction_info = compaction.beforeTurn(req.session_id)
-            except compaction.BlockedError:
-                raise
-            except Exception as e:  # noqa: BLE001 - 压缩失败不阻断对话
-                agent_logging.logError(e, source="compaction")
-                compaction_info = None
+                WORKSPACE.ensure_working_directory(session_id)
+                _reload_rules(session_id)
+            except workspace.WorkspaceError as error:
+                _raise_workspace_error(error)
+        # 每轮开始前：微压缩 → 重算 Token → 阈值处置（阻断 → 422，不调用模型）
+        try:
+            compaction_info = compaction.beforeTurn(session_id)
+        except compaction.BlockedError:
+            raise
+        except Exception as e:  # noqa: BLE001 - 压缩失败不阻断对话
+            agent_logging.logError(e, source="compaction")
+            compaction_info = None
 
-            started = time.perf_counter()
-            ctx = agent_logging.startTurn(req.session_id, trace_id=x_trace_id)
-            with agent_logging.turnScope(ctx):
+        started = time.perf_counter()
+        ctx = agent_logging.startTurn(session_id, trace_id=x_trace_id)
+        run = session_runtime.RUNS.begin(session_id, ctx.turn_id)
+        progress = session_runtime.ProgressCallbackHandler(session_runtime.RUNS, session_id)
+        with agent_logging.turnScope(ctx):
+            try:
+                if message is not None:
+                    agent_logging.recordUserInput(session_id, message)
+                elif resumed:
+                    agent_logging.recordSessionEvent(
+                        session_id, "turn_resumed", turn_id=ctx.turn_id
+                    )
+                cfg = _config(session_id)
+                cfg.update(agent_logging.buildRunConfig(ctx))
+                cfg["callbacks"].extend([tm.UsageAnchorHandler(session_id), progress])
+                result = agent.invoke(_turnPayload(message), cfg)
+                messages = result["messages"]
+                cancelled = bool(
+                    session_runtime.RUNS.cancelRequested(session_id)
+                    or result.get("cancelled")
+                )
+                session_store.save_messages(session_id, messages)  # 每轮落盘
+                agent_logging.recordCheckpoint(
+                    session_id,
+                    "session_store",
+                    f"sessions/{session_id}.json",
+                    len(messages),
+                )
+                # 估算模式：只读消息 + 锚点，不发任何请求。失败不影响回复
                 try:
-                    agent_logging.recordUserInput(req.session_id, req.message)
-                    cfg = _config(req.session_id)
-                    cfg.update(agent_logging.buildRunConfig(ctx))
-                    cfg["callbacks"].append(tm.UsageAnchorHandler(req.session_id))
-                    result = agent.invoke(
-                        {"messages": [("user", req.message)]},
-                        cfg,
+                    context_ledger = tm.collectContextData(session_id, messages)
+                    agent_logging.logForDebugging(
+                        f"context usage total={context_ledger['total_tokens']} "
+                        f"messages={context_ledger['messages_tokens']} "
+                        f"fixed={context_ledger['fixed']} "
+                        f"estimated={context_ledger['is_total_estimated']}",
+                        {"level": "info", "category": "context"},
+                        session_id=session_id,
+                        turn_id=ctx.turn_id,
                     )
-                    messages = result["messages"]
-                    session_store.save_messages(req.session_id, messages)  # 每轮落盘
-                    agent_logging.recordCheckpoint(
-                        req.session_id,
-                        "session_store",
-                        f"sessions/{req.session_id}.json",
-                        len(messages),
-                    )
-                    # 估算模式：只读消息 + 锚点，不发任何请求。失败不影响回复
-                    try:
-                        context_ledger = tm.collectContextData(req.session_id, messages)
-                        agent_logging.logForDebugging(
-                            f"context usage total={context_ledger['total_tokens']} "
-                            f"messages={context_ledger['messages_tokens']} "
-                            f"fixed={context_ledger['fixed']} "
-                            f"estimated={context_ledger['is_total_estimated']}",
-                            {"level": "info", "category": "context"},
-                            session_id=req.session_id,
-                            turn_id=ctx.turn_id,
-                        )
-                    except Exception as e:  # noqa: BLE001 - Token 统计失败不影响对话
-                        context_ledger = None
-                        agent_logging.logError(e, source="token_context")
-                except Exception as e:
-                    # 只记录，仍然向上抛 → 500（与改造前一致）
-                    agent_logging.recordTurnAborted(
-                        ctx, e, duration_ms=int((time.perf_counter() - started) * 1000)
-                    )
-                    raise
-                agent_logging.recordTurnEnd(
-                    ctx,
-                    duration_ms=int((time.perf_counter() - started) * 1000),
+                except Exception as e:  # noqa: BLE001 - Token 统计失败不影响对话
+                    context_ledger = None
+                    agent_logging.logError(e, source="token_context")
+            except Exception as e:
+                duration_ms = int((time.perf_counter() - started) * 1000)
+                session_runtime.RUNS.finish(session_id, "error", error=str(e))
+                # 只记录，仍然向上抛 → 500（与改造前一致）
+                agent_logging.recordTurnAborted(ctx, e, duration_ms=duration_ms)
+                raise
+            duration_ms = int((time.perf_counter() - started) * 1000)
+            if cancelled:
+                agent_logging.recordSessionEvent(
+                    session_id,
+                    "turn_interrupted",
+                    turn_id=ctx.turn_id,
+                    duration_ms=duration_ms,
                     message_count=len(messages),
                 )
-    except compaction.BlockedError as e:
-        raise HTTPException(
-            status_code=422,
-            detail={
-                "error_code": e.code,
-                "message": e.message,
-                "hint": "POST /compact/{session_id} 后重试",
-            },
-        )
+                session_runtime.RUNS.finish(session_id, "cancelled")
+                agent_logging.recordTurnEnd(
+                    ctx,
+                    duration_ms=duration_ms,
+                    message_count=len(messages),
+                    outcome="aborted",
+                    error_code="TURN_ABORTED",
+                )
+            else:
+                session_runtime.RUNS.finish(session_id, "completed")
+                agent_logging.recordTurnEnd(
+                    ctx,
+                    duration_ms=duration_ms,
+                    message_count=len(messages),
+                )
+        return {
+            "ctx": ctx,
+            "run": run,
+            "messages": messages,
+            "reply": _replyText(messages),
+            "context_ledger": context_ledger,
+            "compaction_info": compaction_info,
+            "cancelled": cancelled,
+        }
 
+
+def _applyTurnHeaders(response: Response, turn: dict) -> None:
+    ctx = turn["ctx"]
+    context_ledger = turn["context_ledger"]
+    compaction_info = turn["compaction_info"]
     response.headers["X-Trace-Id"] = ctx.trace_id or ""
     response.headers["X-Turn-Id"] = ctx.turn_id or ""
+    response.headers["X-Turn-Status"] = "cancelled" if turn["cancelled"] else "completed"
     if context_ledger is not None:
         usage = tm.buildContextUsage(context_ledger)
         response.headers["X-Context-Tokens"] = str(usage["total_tokens"])
@@ -377,7 +480,128 @@ def chat(
             response.headers["X-Compaction"] = "none"
         if compaction_info.get("microcompact"):
             response.headers["X-Microcompact"] = "cleared"
-    return {"session_id": req.session_id, "reply": messages[-1].content}
+
+
+@api.post("/chat")
+def chat(
+    req: ChatRequest,
+    response: Response,
+    x_trace_id: str | None = Header(default=None, alias="X-Trace-Id"),
+):
+    _ensure_restored(req.session_id)
+    try:
+        turn = _runTurn(req.session_id, req.message, x_trace_id=x_trace_id)
+    except compaction.BlockedError as e:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error_code": e.code,
+                "message": e.message,
+                "hint": "POST /compact/{session_id} 后重试",
+            },
+        )
+    _applyTurnHeaders(response, turn)
+    return {"session_id": req.session_id, "reply": turn["reply"]}
+
+
+def _resumeInfo(session_id: str) -> dict:
+    """判断会话是否有"没跑完"的轮次可以续跑。
+
+    只看运行态状态是不够的：用户可能在模型已经输出完整回答后才点停止，
+    此时历史尾部是完整 assistant 消息，再发一次"无输入续跑"既没有意义，
+    也会让 thinking 模式因为缺少 reasoning_content 拒绝请求。
+    因此统一以落盘消息的尾部形态为准；运行态只用于区分"正在运行"。
+    """
+    snapshot = session_runtime.RUNS.snapshot(session_id)
+    if snapshot is not None and snapshot["running"]:
+        return {"allowed": False, "reason": "running", "session_id": session_id}
+    try:
+        messages = session_store.load_messages(session_id) or []
+    except Exception:
+        messages = []
+    if session_runtime.lastMessageNeedsResume(messages):
+        reason = snapshot["status"] if snapshot is not None else "interrupted"
+        return {"allowed": True, "reason": reason, "session_id": session_id}
+    return {"allowed": False, "reason": "idle", "session_id": session_id}
+
+
+@api.post("/chat/{session_id}/stop")
+def stop_chat(session_id: str):
+    """请求停止当前轮：只发信号，不删内容；等 /chat 返回后前端刷新历史。"""
+    result = session_runtime.RUNS.requestStop(session_id)
+    if APPROVALS is not None:
+        # /chat 可能正卡在审批等待：先放行它，取消检查才能走到下一节点
+        APPROVALS.clear_session(session_id)
+    if result["found"]:
+        agent_logging.recordSessionEvent(session_id, "stop_requested")
+    return {
+        "session_id": session_id,
+        "stopped": bool(result["found"]),
+        "status": result["status"],
+    }
+
+
+@api.get("/chat/{session_id}/progress")
+def chat_progress(session_id: str):
+    """当前/最近一轮的进度快照。刻意不拿会话锁：/chat 正持有时也能查。"""
+    snapshot = session_runtime.RUNS.snapshot(session_id)
+    can_resume = _resumeInfo(session_id)["allowed"] if snapshot is None or not snapshot["running"] else False
+    if snapshot is None:
+        snapshot = {
+            "session_id": session_id,
+            "turn_id": "",
+            "status": "idle",
+            "running": False,
+            "stopping": False,
+            "phase": "idle",
+            "activity": "",
+            "step": 0,
+            "error": None,
+            "started_at": None,
+            "finished_at": None,
+            "elapsed_ms": 0,
+            "events": [],
+        }
+    snapshot["can_resume"] = bool(can_resume)
+    return snapshot
+
+
+@api.post("/chat/{session_id}/resume")
+def resume_chat(
+    session_id: str,
+    response: Response,
+    x_trace_id: str | None = Header(default=None, alias="X-Trace-Id"),
+):
+    """续跑：不追加新的用户消息，让图从已持久化的历史继续。"""
+    info = _resumeInfo(session_id)
+    if not info["allowed"]:
+        code = "session_running" if info["reason"] == "running" else "not_resumable"
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error_code": code,
+                "message": "Session is running." if code == "session_running" else "Nothing to resume.",
+            },
+        )
+    _ensure_restored(session_id)
+    try:
+        turn = _runTurn(session_id, None, x_trace_id=x_trace_id, resumed=True)
+    except compaction.BlockedError as e:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error_code": e.code,
+                "message": e.message,
+                "hint": "POST /compact/{session_id} 后重试",
+            },
+        )
+    _applyTurnHeaders(response, turn)
+    return {
+        "session_id": session_id,
+        "reply": turn["reply"],
+        "resumed": True,
+        "cancelled": turn["cancelled"],
+    }
 
 
 @api.get("/history/{session_id}")
@@ -395,12 +619,14 @@ def history(session_id: str):
 
 @api.delete("/session/{session_id}")
 def reset(session_id: str):
-    # 先取消挂起的审批：/chat 可能正持有会话锁等裁决，先放行它才能拿到锁
+    # 先请求停止并取消挂起的审批：/chat 可能正持有会话锁等裁决，先放行它才能拿到锁
+    session_runtime.RUNS.requestStop(session_id)
     if APPROVALS is not None:
         APPROVALS.clear_session(session_id)
     with _locks[session_id]:
         session_store.clear_session(session_id)  # 删 JSON 文件
         agent.checkpointer.delete_thread(session_id)  # 清内存 checkpoint
+        session_runtime.RUNS.reset(session_id)
         _restored.discard(session_id)
         if WORKSPACE is not None:
             WORKSPACE.reset(session_id)  # 工作空间回到启动默认值，并落一条审计
@@ -528,6 +754,29 @@ def _sessionSummary(path: Path) -> dict | None:
         .astimezone()
         .isoformat(timespec="seconds"),
     }
+
+
+def _materializedSessionIds() -> set[str]:
+    """真正产生过对话的会话：文件必须是列表型会话 JSON。
+
+    点"新会话"只会创建 header/workspace 身份；没有发过消息就没有 `<sid>.json`。
+    工作区计数必须以这个集合为准，否则反复点新会话会把数字越堆越大。
+    """
+    directory = session_store.SESSIONS_DIR
+    ids: set[str] = set()
+    if not directory.exists():
+        return ids
+    for path in directory.glob("*.json"):
+        name = path.name
+        if name.endswith(".workspace.json") or name.endswith(".header.json"):
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(data, list):
+            ids.add(path.stem)
+    return ids
 
 
 def _workspaceIndex() -> tuple[dict[str, dict], dict[str, int], set[str]]:
@@ -845,8 +1094,19 @@ def workspace_capabilities():
 @api.get("/workspaces")
 def list_workspaces():
     registry = _registry()
+    materialized = _materializedSessionIds()
+    archived = set(registry.archived_session_ids)
+    workspaces = []
+    for workspace in registry.describe():
+        # 只把有对话内容的会话计入工作区；空身份（新会话未发送）不占数量
+        session_ids = [
+            session_id
+            for session_id in workspace["session_ids"]
+            if session_id in materialized and session_id not in archived
+        ]
+        workspaces.append({**workspace, "session_ids": session_ids})
     return {
-        "workspaces": registry.describe(),
+        "workspaces": workspaces,
         "archived_session_ids": list(registry.archived_session_ids),
         "pinned_session_ids": list(registry.pinned_session_ids),
         "default_workspace_id": registry.stateSnapshot()["defaultWorkspaceId"],

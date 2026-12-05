@@ -28,6 +28,16 @@
   const filePreviewHead = $('filePreviewHead');
   const filePreviewBody = $('filePreviewBody');
   const fileSearch = $('fileSearch');
+  const runStatus = $('runStatus');
+  const runDot = $('runDot');
+  const runActivity = $('runActivity');
+  const runTimer = $('runTimer');
+  const runStop = $('runStop');
+  const runResume = $('runResume');
+  const runDismiss = $('runDismiss');
+  const runEvents = $('runEvents');
+  const workspaceBtn = $('workspaceBtn');
+  const workspaceLabel = $('workspaceLabel');
 
   const BUG_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="13.2" rx="5.4" ry="6.4"></ellipse><path d="M12 7v12.4"></path><path d="M6.7 9.6 3.6 8.1M6.5 13.1H3.2M6.8 16.6 3.9 18.1M17.3 9.6l3.1-1.5M17.5 13.1h3.3M17.2 16.6l2.9 1.5"></path><path d="M9.6 5.6 8.1 3.3M14.4 5.6l1.5-2.3"></path></svg>`;
 
@@ -81,6 +91,9 @@
     capabilities: null,
     approvals: [],
     pollTimer: null,
+    progressTimer: null,
+    runClock: null,
+    runSnapshot: null,
     sending: false,
     counting: false,
     expanded: false,
@@ -93,11 +106,6 @@
   };
 
   /* ---------------------------------------------------------------- 工具 */
-
-  function newId() {
-    if (window.crypto && typeof window.crypto.randomUUID === 'function') return window.crypto.randomUUID();
-    return 's-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-  }
 
   function escapeHtml(value) {
     return String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => ({
@@ -254,7 +262,17 @@
     return state.workspaces.find((item) => item.id === state.activeWorkspaceId) || null;
   }
 
+  function updateWorkspaceLabel() {
+    const workspace = activeWorkspace();
+    workspaceLabel.textContent = workspace ? (workspace.title || workspace.path) : '未分组';
+    workspaceBtn.title = workspace
+      ? `${workspace.path}\n点击切换工作区`
+      : '当前没有工作区，点击选择';
+    workspaceBtn.classList.toggle('is-muted', !workspace);
+  }
+
   function renderWorkspaceTree() {
+    updateWorkspaceLabel();
     workspaceTree.innerHTML = '';
     if (!state.workspaces.length) {
       const empty = document.createElement('div');
@@ -301,7 +319,16 @@
   }
 
   async function selectWorkspace(workspaceId) {
+    const previous = state.activeWorkspaceId;
     state.activeWorkspaceId = workspaceId || null;
+    if (previous !== state.activeWorkspaceId && !state.sending && !state.messages.length) {
+      // 空白页切工作区：丢弃上一个工作区里尚未发送的空会话身份
+      state.sessionId = null;
+      state.usage = null;
+      state.cost = null;
+      state.workspace = null;
+      renderStatus();
+    }
     renderWorkspaceTree();
     const workspace = activeWorkspace();
     convSectionTitle.textContent = workspace ? workspace.title : '全部会话';
@@ -599,6 +626,160 @@
     }
   }
 
+  /* ---------------------------------------------------------------- 运行进度 / 中断 */
+
+  function fmtElapsed(ms) {
+    const total = Math.max(0, Math.floor(Number(ms || 0) / 1000));
+    if (total < 60) return `${total}s`;
+    const minutes = Math.floor(total / 60);
+    const seconds = total % 60;
+    if (minutes < 60) return `${minutes}m ${seconds}s`;
+    return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+  }
+
+  function runElapsedMs() {
+    const snap = state.runSnapshot;
+    if (!snap || !snap.started_at) return 0;
+    const end = snap.finished_at ? snap.finished_at * 1000 : Date.now();
+    return Math.max(0, end - snap.started_at * 1000);
+  }
+
+  function renderRunStatus() {
+    const snap = state.runSnapshot;
+    const active = !!(snap && (snap.running || snap.stopping));
+    const busy = state.sending || active;
+    const canResume = !!(snap && snap.can_resume && !busy);
+    if (!busy && !canResume) {
+      runStatus.hidden = true;
+      stopRunClock();
+      return;
+    }
+    runStatus.hidden = false;
+    runStatus.classList.toggle('is-running', busy);
+    runStatus.classList.toggle('is-done', !busy);
+    runDot.className = 'run-dot' + (busy ? ' is-running' : ' is-done');
+
+    let activity;
+    if (snap && (snap.running || snap.stopping)) activity = snap.activity || '正在思考';
+    else if (busy) activity = '正在启动…';
+    else activity = '已停止 · 可继续';
+    runActivity.textContent = activity;
+    runTimer.textContent = fmtElapsed(runElapsedMs());
+
+    const stoppable = !!(snap && (snap.running || snap.stopping));
+    runStop.hidden = !stoppable;
+    runStop.disabled = !!(snap && snap.stopping);
+    runResume.hidden = !canResume;
+    runDismiss.hidden = !canResume;
+
+    runEvents.innerHTML = '';
+    const events = (snap && snap.events) || [];
+    events.slice(-6).forEach((event) => {
+      const li = document.createElement('li');
+      li.className = `run-event run-event-${event.kind || 'info'}`;
+      const label = document.createElement('span');
+      label.className = 'run-event-label';
+      label.textContent = event.label || '';
+      const detail = document.createElement('span');
+      detail.className = 'run-event-detail';
+      detail.textContent = event.detail || '';
+      const time = document.createElement('span');
+      time.className = 'run-event-time';
+      time.textContent = event.duration_ms != null ? `${event.duration_ms}ms` : '';
+      li.append(label, detail, time);
+      runEvents.appendChild(li);
+    });
+
+    if (busy) startRunClock();
+    else stopRunClock();
+  }
+
+  async function pollProgress() {
+    const sessionId = state.sessionId;
+    if (!sessionId) return;
+    try {
+      const data = await api(`/chat/${encodeURIComponent(sessionId)}/progress`);
+      if (sessionId !== state.sessionId) return;
+      state.runSnapshot = data;
+      renderRunStatus();
+    } catch (err) {
+      // 进度是 best-effort：接口暂不可用不影响对话
+    }
+  }
+
+  function startProgressPolling() {
+    stopProgressPolling();
+    pollProgress();
+    state.progressTimer = setInterval(pollProgress, 700);
+  }
+
+  function stopProgressPolling() {
+    if (state.progressTimer) clearInterval(state.progressTimer);
+    state.progressTimer = null;
+  }
+
+  function startRunClock() {
+    if (state.runClock) return;
+    state.runClock = setInterval(() => {
+      if (!runStatus.hidden) renderRunStatus();
+    }, 1000);
+  }
+
+  function stopRunClock() {
+    if (state.runClock) clearInterval(state.runClock);
+    state.runClock = null;
+  }
+
+  async function stopRun() {
+    const sessionId = state.sessionId;
+    if (!sessionId) return;
+    runStop.disabled = true;
+    runActivity.textContent = '正在停止…';
+    try {
+      await api(`/chat/${encodeURIComponent(sessionId)}/stop`, { method: 'POST' });
+      toast('正在停止当前回复…');
+    } catch (err) {
+      toast(`停止失败：${err.message}`);
+      runStop.disabled = false;
+    }
+    pollProgress();
+  }
+
+  async function resumeRun() {
+    if (!state.sessionId || state.sending) return;
+    const sessionId = state.sessionId;
+    state.sending = true;
+    state.runSnapshot = null;
+    updateSend();
+    showTyping();
+    startProgressPolling();
+    startApprovalPolling();
+    try {
+      await api(`/chat/${encodeURIComponent(sessionId)}/resume`, { method: 'POST' });
+      hideTyping();
+      await loadHistory(sessionId);
+      await Promise.all([
+        refreshUsage().catch(() => {}),
+        refreshCost(),
+        refreshWorkspace().catch(() => {}),
+        loadSessions(),
+        loadWorkspaces(),
+      ]);
+    } catch (err) {
+      hideTyping();
+      state.messages.push({ role: 'error', content: `续跑失败：${err.message}` });
+      renderMessages();
+      scrollToBottom();
+    } finally {
+      stopApprovalPolling();
+      state.sending = false;
+      updateSend();
+      await pollProgress();
+      if (state.runSnapshot && state.runSnapshot.running) startProgressPolling();
+      input.focus();
+    }
+  }
+
   /* ---------------------------------------------------------------- 权限模式 */
 
   function updateModeLabels() {
@@ -614,6 +795,7 @@
 
   function openModeMenu(anchor) {
     closeModeMenu();
+    closeWorkspaceMenu();
     const menu = document.createElement('div');
     menu.className = 'mode-menu';
     menu.id = 'modeMenu';
@@ -643,6 +825,70 @@
     document.body.appendChild(menu);
     const rect = anchor.getBoundingClientRect();
     const width = 280;
+    menu.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))}px`;
+    menu.style.top = `${Math.min(rect.bottom + 6, window.innerHeight - menu.offsetHeight - 8)}px`;
+  }
+
+  function closeWorkspaceMenu() {
+    const menu = $('workspaceMenu');
+    if (menu) menu.remove();
+  }
+
+  function openWorkspaceMenu(anchor) {
+    closeWorkspaceMenu();
+    closeModeMenu();
+    const menu = document.createElement('div');
+    menu.className = 'mode-menu';
+    menu.id = 'workspaceMenu';
+    menu.style.width = '300px';
+
+    const title = document.createElement('div');
+    title.className = 'mode-menu-title';
+    title.textContent = '切换工作区';
+    menu.appendChild(title);
+
+    if (!state.workspaces.length) {
+      const empty = document.createElement('div');
+      empty.className = 'mode-menu-empty';
+      empty.textContent = '还没有工作区';
+      menu.appendChild(empty);
+    }
+
+    state.workspaces.forEach((workspace) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'mode-item' + (workspace.id === state.activeWorkspaceId ? ' is-active' : '');
+      const name = document.createElement('span');
+      name.textContent = workspace.title || workspace.path;
+      const hint = document.createElement('small');
+      hint.textContent = workspace.path;
+      btn.append(name, hint);
+      btn.addEventListener('click', () => {
+        closeWorkspaceMenu();
+        if (workspace.id !== state.activeWorkspaceId) selectWorkspace(workspace.id);
+      });
+      menu.appendChild(btn);
+    });
+
+    const divider = document.createElement('div');
+    divider.className = 'mode-menu-divider';
+    const create = document.createElement('button');
+    create.type = 'button';
+    create.className = 'mode-item';
+    const createName = document.createElement('span');
+    createName.textContent = '＋ 新建工作区';
+    const createHint = document.createElement('small');
+    createHint.textContent = '选择一个目录并加入工作区';
+    create.append(createName, createHint);
+    create.addEventListener('click', () => {
+      closeWorkspaceMenu();
+      openBrowse();
+    });
+    menu.append(divider, create);
+
+    document.body.appendChild(menu);
+    const rect = anchor.getBoundingClientRect();
+    const width = 300;
     menu.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))}px`;
     menu.style.top = `${Math.min(rect.bottom + 6, window.innerHeight - menu.offsetHeight - 8)}px`;
   }
@@ -1057,25 +1303,35 @@
     sendBtn.disabled = state.sending || !input.value.trim();
   }
 
-  async function newChat() {
-    let sessionId = newId();
-    if (state.activeWorkspaceId) {
-      try {
-        const created = await api('/sessions', {
-          method: 'POST',
-          body: JSON.stringify({ workspace_id: state.activeWorkspaceId }),
-        });
-        sessionId = created.session_id;
-      } catch (err) {
-        toast(`创建会话失败：${err.message}`);
-      }
+  async function ensureSession() {
+    if (state.sessionId) return state.sessionId;
+    const body = state.activeWorkspaceId
+      ? { workspace_id: state.activeWorkspaceId }
+      : {};
+    const created = await api('/sessions', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+    state.sessionId = created.session_id;
+    return state.sessionId;
+  }
+
+  function newChat() {
+    if (state.sending) {
+      toast('请先停止当前回复');
+      return;
     }
-    state.sessionId = sessionId;
+    // 会话身份延迟到第一条消息再创建：只点"新会话"不产生空会话，也不占用工作区计数
+    state.sessionId = null;
     state.messages = [];
     state.usage = null;
     state.cost = null;
     state.workspace = null;
     state.approvals = [];
+    state.runSnapshot = null;
+    stopProgressPolling();
+    stopRunClock();
+    renderRunStatus();
     renderApprovals();
     updateModeLabels();
     setPanel(false);
@@ -1087,11 +1343,14 @@
     resizeInput();
     updateSend();
     input.focus();
-    refreshWorkspace().catch(() => {});
-    loadWorkspaces().catch(() => {});
   }
 
   async function selectSession(sessionId) {
+    if (state.sending) {
+      toast('请先停止当前回复');
+      renderSessions();
+      return;
+    }
     if (!sessionId || sessionId === state.sessionId) {
       renderSessions();
       return;
@@ -1105,6 +1364,10 @@
     state.usage = null;
     state.cost = null;
     state.workspace = null;
+    state.runSnapshot = null;
+    stopProgressPolling();
+    stopRunClock();
+    renderRunStatus();
     renderSessions();
     renderStatus();
     messagesEl.innerHTML = '';
@@ -1114,7 +1377,9 @@
         refreshUsage().catch(() => {}),
         refreshCost(),
         refreshWorkspace().catch(() => {}),
+        pollProgress(),
       ]);
+      if (state.runSnapshot && state.runSnapshot.running) startProgressPolling();
     } catch (err) {
       toast(`读取会话失败：${err.message}`);
     }
@@ -1123,9 +1388,16 @@
   async function send() {
     const text = input.value.trim();
     if (!text || state.sending) return;
-    if (!state.sessionId) state.sessionId = newId();
+    let sessionId;
+    try {
+      sessionId = await ensureSession();
+    } catch (err) {
+      toast(`创建会话失败：${err.message}`);
+      return;
+    }
 
     state.sending = true;
+    state.runSnapshot = null;
     updateSend();
     state.messages.push({ role: 'human', content: text });
     setEmpty(false);
@@ -1134,19 +1406,22 @@
     resizeInput();
     updateSend();
     showTyping();
+    startProgressPolling();
+    startApprovalPolling();
 
     try {
       const data = await api('/chat', {
         method: 'POST',
-        body: JSON.stringify({ session_id: state.sessionId, message: text }),
+        body: JSON.stringify({ session_id: sessionId, message: text }),
       });
       hideTyping();
-      await loadHistory(state.sessionId);
+      await loadHistory(sessionId);
       await Promise.all([
         refreshUsage().catch(() => {}),
         refreshCost(),
         refreshWorkspace().catch(() => {}),
         loadSessions(),
+        loadWorkspaces(),
       ]);
       if (!state.messages.length && data.reply) {
         state.messages.push({ role: 'ai', content: data.reply });
@@ -1160,8 +1435,14 @@
       scrollToBottom();
     } finally {
       stopApprovalPolling();
+      stopProgressPolling();
       state.sending = false;
       updateSend();
+      await pollProgress();
+      if (state.runSnapshot && state.runSnapshot.running) startProgressPolling();
+      if (state.runSnapshot && state.runSnapshot.status === 'cancelled') {
+        toast('已停止当前回复');
+      }
       input.focus();
     }
   }
@@ -1169,6 +1450,12 @@
   /* ---------------------------------------------------------------- 绑定 */
 
   $('newSession').addEventListener('click', newChat);
+  runStop.addEventListener('click', stopRun);
+  runResume.addEventListener('click', resumeRun);
+  runDismiss.addEventListener('click', () => {
+    state.runSnapshot = null;
+    renderRunStatus();
+  });
   $('togglePanel').addEventListener('click', () => setPanel(!state.panelOpen));
   $('openPanel').addEventListener('click', () => setPanel(true));
   $('closePanel').addEventListener('click', () => setPanel(false));
@@ -1181,8 +1468,13 @@
     event.stopPropagation();
     openModeMenu(event.currentTarget);
   });
+  workspaceBtn.addEventListener('click', (event) => {
+    event.stopPropagation();
+    openWorkspaceMenu(event.currentTarget);
+  });
   document.addEventListener('click', (event) => {
     if (!event.target.closest('#modeMenu')) closeModeMenu();
+    if (!event.target.closest('#workspaceMenu')) closeWorkspaceMenu();
   });
   $('approvals').addEventListener('click', (event) => {
     const btn = event.target.closest('[data-decision]');
@@ -1359,6 +1651,7 @@
     if (event.key !== 'Escape') return;
     if (!browseModal.hidden) closeBrowse();
     else if (!fileModal.hidden) closeFiles();
+    else if ($('workspaceMenu')) closeWorkspaceMenu();
     else if (state.panelOpen) setPanel(false);
   });
 

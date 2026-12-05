@@ -97,11 +97,11 @@
           <span class="chip-preview">预览版</span>
         </div>
         <div class="empty-meta">
-          <span class="meta-item">
+          <button type="button" class="meta-item meta-btn" id="workspaceBtn" title="切换工作区">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5v9a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-6a2 2 0 0 0-2-2h-6l-2-3h-5a2 2 0 0 0-2 2Z"></path></svg>
-            <span>bug_repair_agent</span>
+            <span id="workspaceLabel">未分组</span>
             <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="m6 9 6 6 6-6"></path></svg>
-          </span>
+          </button>
           <button class="meta-item meta-btn" id="modeBtn">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"></circle><path d="M12 3.5v2.2M12 18.3v2.2M4.6 12h2.2M17.2 12h2.2M6.8 6.8l1.6 1.6M15.6 15.6l1.6 1.6M17.2 6.8l-1.6 1.6M8.4 15.6l-1.6 1.6"></path></svg>
             <span class="mode-label">标准模式</span>
@@ -115,6 +115,17 @@
       </div>
 
       <div class="composer-wrap">
+        <div class="run-status" id="runStatus" hidden>
+          <div class="run-head">
+            <span class="run-dot" id="runDot"></span>
+            <span class="run-activity" id="runActivity">正在思考…</span>
+            <span class="run-timer" id="runTimer"></span>
+            <button type="button" class="pbtn run-stop" id="runStop" hidden>停止</button>
+            <button type="button" class="pbtn primary run-resume" id="runResume" hidden>继续</button>
+            <button type="button" class="icon-btn run-dismiss" id="runDismiss" hidden title="隐藏">×</button>
+          </div>
+          <ul class="run-events" id="runEvents"></ul>
+        </div>
         <div class="approvals" id="approvals" hidden></div>
         <form class="composer" id="composer">
           <textarea id="input" rows="1" placeholder="描述你想要修复的问题，/ 调用指令，@ 文件或对话"></textarea>

@@ -21,6 +21,8 @@ from langgraph.graph import END, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
 
+from session_runtime import TOOL_NOT_STARTED
+
 
 # ========== 1. 状态定义 ==========
 class AgentState(TypedDict, total=False):
@@ -30,6 +32,8 @@ class AgentState(TypedDict, total=False):
     stop_hook_active: bool
     stop_hook_blocks: int
     stop_hook_blocked: bool
+    # 用户主动停止：只结束当前轮，保留已产生的内容与队列
+    cancelled: bool
     # budget 触顶标记：子代理据此把 status 判成 "max_turns"，不靠猜提示词文本
     budget_exhausted: bool
 
@@ -105,6 +109,9 @@ def _transcript(messages) -> list[dict]:
 
 
 def route_after_thought(state: AgentState, default_max_turns: int | None = None):
+    if state.get("cancelled"):
+        # 已请求停止：还有未收尾的工具调用就先合成结果，再结束
+        return "tools" if _has_tool_calls(state) else "stop"
     has_tools = _has_tool_calls(state)
     max_turns = _effective_max_turns(state, default_max_turns)
     turns = int(state.get("turns", 0))
@@ -130,6 +137,21 @@ def budget_node(state: AgentState, default_max_turns: int | None = None) -> dict
     return {"messages": [*results, notice], "budget_exhausted": True}
 
 
+def _closePendingToolCalls(state: AgentState) -> dict:
+    """中断在工具分派前：给每个待执行的调用补一条明确的"未开始"结果。"""
+    calls = list(getattr(state["messages"][-1], "tool_calls", None) or [])
+    results = [
+        ToolMessage(
+            content=TOOL_NOT_STARTED.format(name=call.get("name") or "tool"),
+            tool_call_id=call.get("id") or "",
+            name=call.get("name") or None,
+            status="error",
+        )
+        for call in calls
+    ]
+    return {"messages": results, "cancelled": True}
+
+
 def stop_node(
     state: AgentState,
     config,
@@ -138,6 +160,10 @@ def stop_node(
     cwd_provider: Callable[[], str | None] | None = None,
     block_cap: int | None = None,
 ) -> dict:
+    if state.get("cancelled"):
+        # 用户停止时不再执行 Stop hook：hook 的职责是决定"能不能收尾"，
+        # 而中断的收尾是用户明确要求的，不能被 hook 再拉回思考。
+        return {"stop_hook_active": False, "stop_hook_blocked": False}
     configurable = (config or {}).get("configurable") or {}
     session_id = str(configurable.get("thread_id") or "default")
     cwd = None
@@ -176,6 +202,8 @@ def stop_node(
 
 
 def route_after_stop(state: AgentState):
+    if state.get("cancelled"):
+        return END
     return "thought" if state.get("stop_hook_blocked") else END
 
 
@@ -191,14 +219,25 @@ def build_agent_graph(
     cwd_provider: Callable[[], str | None] | None = None,
     default_max_turns: int | None = None,
     block_cap: int | None = None,
+    cancel_provider: Callable[[], bool] | None = None,
     checkpointer=None,
 ):
     """编译一张 ReAct 图：thought -> tools -> thought，带 maxTurns 与 Stop hook 出口。
 
     model_provider 每次思考现取模型；tools 在编译期固定（ToolNode 需要稳定列表）。
+    cancel_provider 每个节点边界现取：返回 True 时结束当前轮，不删除已产生内容。
     """
     prompt_of = system_prompt_provider or (lambda messages=None: "")
     toolset = list(tools)
+    tool_node = ToolNode(toolset)
+
+    def _cancelled() -> bool:
+        if cancel_provider is None:
+            return False
+        try:
+            return bool(cancel_provider())
+        except Exception:  # noqa: BLE001 - 取消检查失败按"未取消"处理
+            return False
 
     def _hooks():
         if hooks_provider is None:
@@ -209,9 +248,26 @@ def build_agent_graph(
             return None
 
     def thought_node(state: AgentState) -> dict:
+        if _cancelled():
+            return {"cancelled": True, "stop_hook_active": False, "stop_hook_blocked": False}
         messages = [SystemMessage(content=prompt_of(state.get("messages", [])))] + state["messages"]
         response = model_provider().bind_tools(toolset).invoke(messages)
-        return {"messages": [response], "turns": int(state.get("turns", 0)) + 1}
+        update = {
+            "messages": [response],
+            "turns": int(state.get("turns", 0)) + 1,
+            # 模型调用期间点过停止：保留这次回复，但不再把工具调用发出去。
+            # 同时把上一轮残留的 cancelled 清掉，新的一轮从干净状态开始。
+            "cancelled": _cancelled(),
+        }
+        return update
+
+    def tools_node(state: AgentState, config) -> dict:
+        if _cancelled():
+            return _closePendingToolCalls(state)
+        result = tool_node.invoke(state, config)
+        if _cancelled():
+            result = {**result, "cancelled": True}
+        return result
 
     def stop_node_bound(state: AgentState, config) -> dict:
         return stop_node(
@@ -227,7 +283,7 @@ def build_agent_graph(
 
     builder = StateGraph(AgentState)
     builder.add_node("thought", thought_node)
-    builder.add_node("tools", ToolNode(toolset))
+    builder.add_node("tools", tools_node)
     builder.add_node("stop", stop_node_bound)
     builder.add_node("budget", budget_node_bound)
     builder.set_entry_point("thought")
