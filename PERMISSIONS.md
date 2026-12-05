@@ -100,6 +100,21 @@ Read(C:/work/app/**)     绝对路径
   `ls; rm -rf` 不能靠一条前缀规则放行
 - `formatRule(parseRule(x))` 与规范写法互逆（别名会归一成规范名）
 
+### 只读测试（`test_runs_read_only`，默认关闭）
+
+`pytest tests/...` 与 `python -m pytest tests/...` 会执行仓库代码，**默认不算只读**，
+照常走审批。只有显式打开 `PermissionManager(test_runs_read_only=True)` 时才按只读放行
+（评测没有审批通道，ask 等于拒绝，由 `scripts/langfuse_swebench.py` 打开）。
+
+收窄条件缺一不可，见 `shell_runtime.classify.isReadOnlyTestRun`：
+
+- 入口只能是 `pytest` 或 `python -m pytest`（`python3` / `py` / `python.exe` 同理）
+- 至少一个位置参数指向测试路径（`tests/`、`test_*.py`、`*_test.py`）
+- 不出现写文件或加载插件的参数：`--basetemp`、`--junitxml`、`-o`、`-p` 等
+- 仍然受敏感路径、工作根边界、`cd` 越界与结构级禁止项（`;` / `&&` / 真重定向）约束
+
+另外 `cmd 2>&1` / `cmd 1>&2` 只是把 stderr 并到 stdout，不落盘，不再被算成重定向。
+
 ---
 
 ## 4. 审批通道（ask 的唯一去处）
