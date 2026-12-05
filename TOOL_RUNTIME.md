@@ -28,8 +28,12 @@ tool_runtime/
     ├── common.py     基类、文件类型识别、行号格式化、读后写门禁
     ├── read.py       Read
     ├── write.py      Write
-    └── edit.py       Edit
+    ├── edit.py       Edit
+    └── agent.py      Task（派发子代理，转交 subagent_runtime 执行）
 ```
+
+`subagent_runtime/`（`types.py` 类型注册表 + `runner.py` 同步执行器）与 Tool Runtime 平级：
+Task 工具只做参数校验与结果整形，真正的子会话由 runner 跑，工具调用仍回到同一个 Dispatcher。
 
 `workspace/`、`compaction/`、`token_management/`、`agent_logging/` 与 Tool Runtime 平级，互不侵入：
 Tool Runtime 只调用 `agent_logging.recordTranscript / logForDebugging / redactDeep`，
@@ -139,6 +143,10 @@ Tool Runtime 只调用 `agent_logging.recordTranscript / logForDebugging / redac
   Windows Job Object 杀树与配额
 - Bash 子进程沙箱（Windows）：srt-win 包裹（`-c "<bash> <script>"`）、三档模式
   `off/available/required`、违规回传、启动失败分类；见 `SANDBOX.md`
+- Task 子代理派发（同步）：`general-purpose / explore / plan` 三种内置类型，
+  子会话独立 `session_id`（`{parent}--sub-{token}`）与 transcript 文件、按类型过滤工具表、
+  嵌套深度上限 2；子代理的工具调用仍走同一个 Dispatcher（权限/Hook/审计照常生效），
+  父级只收到最终 report（超过 20k 字符由 ResultManager 截断）
 
 **部分实现（接口已就位，无配套基础设施）**
 - OS Sandbox（文件工具）：只有适配接口与能力报告（`available=False`）；
@@ -152,7 +160,8 @@ Tool Runtime 只调用 `agent_logging.recordTranscript / logForDebugging / redac
 - TOCTOU：落盘前复查可收窄窗口，但未使用目录句柄，残余竞态未消除
 
 **未实现（本任务范围外）**
-- MCP / 插件 / Task / Agent 工具
+- MCP / 插件工具
+- Task 的后台模式（`run_in_background`）与子代理级 Hook（SubagentStart / Stop）
 - Linux / macOS 的进程沙箱后端
 - memory-directory 文本检查与 stamp（项目无该机制）
 - connector / 桌面下载 / 跨机器读取限制（项目无这些集成）
