@@ -93,6 +93,34 @@ def test_cancelled_turn_can_resume_without_new_user_message(client, monkeypatch)
     assert progress["can_resume"] is False
 
 
+def test_cancelled_after_final_answer_is_not_resumable(client, monkeypatch):
+    """停止来得太晚、回答已完整时不应再提供续跑。"""
+    _patch_invoke(
+        monkeypatch,
+        [
+            {
+                "messages": [
+                    HumanMessage(content="hi"),
+                    AIMessage(content="已经完整回答"),
+                ],
+                "cancelled": True,
+            }
+        ],
+    )
+
+    response = client.post("/chat", json={"session_id": "late-stop-1", "message": "hi"})
+    assert response.status_code == 200
+    assert response.headers["X-Turn-Status"] == "cancelled"
+
+    progress = client.get("/chat/late-stop-1/progress").json()
+    assert progress["status"] == "cancelled"
+    assert progress["can_resume"] is False
+
+    resumed = client.post("/chat/late-stop-1/resume")
+    assert resumed.status_code == 409
+    assert resumed.json()["detail"]["error_code"] == "not_resumable"
+
+
 def test_completed_turn_is_not_resumable(client, monkeypatch):
     _patch_invoke(
         monkeypatch,

@@ -505,23 +505,23 @@ def chat(
 
 
 def _resumeInfo(session_id: str) -> dict:
-    """判断会话是否有"没跑完"的轮次可以续跑。"""
+    """判断会话是否有"没跑完"的轮次可以续跑。
+
+    只看运行态状态是不够的：用户可能在模型已经输出完整回答后才点停止，
+    此时历史尾部是完整 assistant 消息，再发一次"无输入续跑"既没有意义，
+    也会让 thinking 模式因为缺少 reasoning_content 拒绝请求。
+    因此统一以落盘消息的尾部形态为准；运行态只用于区分"正在运行"。
+    """
     snapshot = session_runtime.RUNS.snapshot(session_id)
     if snapshot is not None and snapshot["running"]:
         return {"allowed": False, "reason": "running", "session_id": session_id}
-    if snapshot is not None and snapshot["status"] in ("cancelled", "error"):
-        return {
-            "allowed": True,
-            "reason": snapshot["status"],
-            "session_id": session_id,
-        }
-    # 进程重启后运行态丢失：从已落盘消息判断尾部是否完整
     try:
         messages = session_store.load_messages(session_id) or []
     except Exception:
         messages = []
     if session_runtime.lastMessageNeedsResume(messages):
-        return {"allowed": True, "reason": "interrupted", "session_id": session_id}
+        reason = snapshot["status"] if snapshot is not None else "interrupted"
+        return {"allowed": True, "reason": reason, "session_id": session_id}
     return {"allowed": False, "reason": "idle", "session_id": session_id}
 
 
