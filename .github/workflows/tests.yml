@@ -30,6 +30,9 @@ jobs:
           cache: pip
       - name: Install dependencies
         run: pip install -r requirements-dev.txt
+      - name: Check frontend/backend API contract
+        shell: bash
+        run: python scripts/api_contract.py
       - name: Run unit tests
         shell: bash
         run: |

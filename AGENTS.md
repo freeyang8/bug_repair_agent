@@ -126,6 +126,9 @@ git branch -D <分支名>
 
 - 运行时：Python 3.12，虚拟环境在 `.venv/`
 - 验证命令：`./.venv/Scripts/python.exe -m pytest -q`
+- 前后端契约检查：`./.venv/Scripts/python.exe scripts/api_contract.py`
+  - 契约快照在 `docs/openapi.json`；后端接口有意变更时先运行 `--write`
+  - 检查内容：OpenAPI 漂移、前端 `api()` / 下载链接的路径、方法、query 参数、JSON body 顶层字段
 - 通过标准：全部通过，且跳过数不超过基线
-- 基线：`1060 passed, 9 skipped`（含沙箱真实用例；4 条 opt-in 与 5 条符号链接用例默认跳过）
+- 基线：`1071 passed, 9 skipped`（含沙箱真实用例；4 条 opt-in 与 5 条符号链接用例默认跳过）
 - 已忽略、绝不入库：`.env`（含密钥）、`.venv/`、`__pycache__/`、`.pytest_cache/`、`sessions/`、`.screenshots/`、`eval_workspace/`
