@@ -146,3 +146,109 @@ def test_background_dispatch_does_not_block_parent(tmp_path):
 
     assert _wait_until(lambda: task.status == "completed")
     assert task.report == "GATED REPORT"
+
+
+def test_task_output_reads_background_report(tmp_path):
+    runtime = _runtime(tmp_path, "bg-output")
+    child = ScriptedChatModel(script=[AIMessage(content="REPORT: 后台任务完成")])
+    setRunnerProvider(SubagentRunner(model=child, dispatcher=runtime.dispatcher))
+
+    started = _dispatch(
+        runtime,
+        "Task",
+        {"subagent_type": "explore", "prompt": "后台跑", "run_in_background": True},
+    )
+    task_id = started.data["task_id"]
+    registry = getSubagentTaskRegistry()
+    assert _wait_until(lambda: not registry.get(task_id).running)
+
+    output = _dispatch(runtime, "TaskOutput", {"task_id": task_id})
+    assert not output.is_error
+    assert output.data["kind"] == "subagent"
+    assert output.data["status"] == "completed"
+    assert output.data["subagent_type"] == "explore"
+    assert "REPORT: 后台任务完成" in output.data["text"]
+
+
+def test_task_output_shows_running_state(tmp_path):
+    runtime = _runtime(tmp_path, "bg-running")
+    child = _gated()
+    setRunnerProvider(SubagentRunner(model=child, dispatcher=runtime.dispatcher))
+
+    started = _dispatch(
+        runtime,
+        "Task",
+        {"subagent_type": "explore", "prompt": "慢任务", "run_in_background": True},
+    )
+    task_id = started.data["task_id"]
+    try:
+        assert child.entered.wait(5)
+        output = _dispatch(runtime, "TaskOutput", {"task_id": task_id})
+        assert not output.is_error
+        assert output.data["status"] == "running"
+        assert "still running" in output.data["text"]
+    finally:
+        child.release.set()
+    assert _wait_until(lambda: getSubagentTaskRegistry().get(task_id).status == "completed")
+
+
+def test_task_stop_cancels_background_subagent(tmp_path):
+    (tmp_path / "note.txt").write_text("hello\n", encoding="utf-8")
+    runtime = _runtime(tmp_path, "bg-stop")
+    child = _gated(tool_call=True)
+    setRunnerProvider(SubagentRunner(model=child, dispatcher=runtime.dispatcher))
+
+    started = _dispatch(
+        runtime,
+        "Task",
+        {"subagent_type": "general-purpose", "prompt": "停不下来的任务", "run_in_background": True},
+    )
+    task_id = started.data["task_id"]
+    assert child.entered.wait(5)
+
+    stopped = _dispatch(runtime, "TaskStop", {"task_id": task_id})
+    assert not stopped.is_error
+    assert stopped.data["kind"] == "subagent"
+    assert stopped.data["status"] == "stopping"
+
+    child.release.set()
+    registry = getSubagentTaskRegistry()
+    assert _wait_until(lambda: registry.get(task_id).status == "killed")
+
+    output = _dispatch(runtime, "TaskOutput", {"task_id": task_id})
+    assert not output.is_error
+    assert output.data["status"] == "killed"
+    assert "cancelled" in output.data["text"]
+
+    again = _dispatch(runtime, "TaskStop", {"task_id": task_id})
+    assert not again.is_error
+    assert again.data["already_finished"] is True
+    assert again.data["status"] == "killed"
+
+
+def test_task_output_and_stop_enforce_session_ownership(tmp_path):
+    runtime = _runtime(tmp_path, "bg-owner")
+    child = ScriptedChatModel(script=[AIMessage(content="owner report")])
+    setRunnerProvider(SubagentRunner(model=child, dispatcher=runtime.dispatcher))
+
+    started = _dispatch(
+        runtime,
+        "Task",
+        {"subagent_type": "explore", "prompt": "归属校验", "run_in_background": True},
+    )
+    task_id = started.data["task_id"]
+    registry = getSubagentTaskRegistry()
+    assert _wait_until(lambda: not registry.get(task_id).running)
+
+    intruder = runtime.base_context.replace(session_id="someone-else")
+    output = _dispatch(runtime, "TaskOutput", {"task_id": task_id}, context=intruder)
+    assert output.is_error
+    assert output.error_code == "task_not_owner"
+
+    stopped = _dispatch(runtime, "TaskStop", {"task_id": task_id}, context=intruder)
+    assert stopped.is_error
+    assert stopped.error_code == "task_not_owner"
+
+    missing = _dispatch(runtime, "TaskOutput", {"task_id": "sub-nope"})
+    assert missing.is_error
+    assert missing.error_code == "task_not_found"
