@@ -138,10 +138,11 @@ def scrubEnv(base: dict | None = None) -> dict:
 
 
 def shellEnv(sandbox: SandboxPolicy | None = None) -> dict:
-    """子进程环境：脱敏；沙箱下把 TEMP/TMP 指到可写的 scratch 目录。
+    """子进程环境：脱敏；有 scratch 时优先把 TEMP/TMP 指过去。
 
-    pytest / 测试框架会往系统临时目录写文件；沙箱以 srt-sandbox 身份运行时
-    对用户 profile 下的 Temp 没有写权限，必须换到 allowWrite 内的目录。
+    pytest / 测试框架会往临时目录写文件。Windows srt 会给沙箱账户设置自己的
+    profile temp（实测可写），并覆盖这里的值；其它后端没有这层重映射，
+    scratch 是唯一确定可写的临时目录。
     """
     env = scrubEnv()
     scratch = getattr(sandbox, "scratch_dir", None) if sandbox is not None else None
