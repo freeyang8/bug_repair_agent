@@ -63,7 +63,8 @@ def policyFromContext(
     include_default_deny: bool = True,
 ) -> SandboxPolicy:
     """按当前会话的工作根生成策略。roots 之外的东西不写进策略（写了会 acl 失败）。"""
-    roots = [Path(item).expanduser().absolute() for item in context.roots()]
+    write_roots = context.write_roots() if hasattr(context, "write_roots") else context.roots()
+    roots = [Path(item).expanduser().absolute() for item in write_roots]
     session_id = str(getattr(context, "session_id", None) or "adhoc")
     scratch = agentHome() / "sandbox" / session_id / "scratch"
     scratch.mkdir(parents=True, exist_ok=True)

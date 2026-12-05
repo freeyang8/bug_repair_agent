@@ -122,9 +122,7 @@ def is_path_under(path, roots: Sequence) -> bool:
     if not roots:
         return False
     absolute = Path(os.path.abspath(str(path)))
-    # 1) lexical + realpath 快路径
-    if is_within(absolute, roots):
-        return True
+    # 1) 真实路径快路径：lexical 在根内但 symlink 指向根外时必须继续判
     try:
         if is_within(canonical_for_write(absolute), roots):
             return True

@@ -16,6 +16,7 @@ ERROR_CODES = (
     "is_directory",
     "binary_file",
     "too_large",
+    "disk_full",
     "no_changes",
     "stale_file",
     "string_not_found",

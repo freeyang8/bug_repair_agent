@@ -26,9 +26,10 @@ from workspace.boundary import (
     dynamicSensitivePatterns,
     matchesSensitive,
 )
-from workspace.paths import canonical_path
+from workspace.paths import canonical_path, is_path_under
 
 from .auto_classifier import AutoClassifierError, getAutoClassifier
+from .danger import catastrophicCommand
 from .errors import PermissionDenied
 from .paths import (
     escapes_working_directory,
@@ -273,6 +274,7 @@ class PermissionManager:
         replaces: str | None = None,
     ) -> PermissionResult:
         roots = context.roots()
+        write_roots = context.write_roots() if hasattr(context, "write_roots") else roots
         rule = self._match_rule("deny", name, aliases, path, roots, context.session_id)
         if rule is not None:
             return self._finish(
@@ -318,7 +320,24 @@ class PermissionManager:
                 path,
                 "write",
             )
-        outside = escapes_working_directory(path, roots)
+        sandbox_mode = getattr(context, "sandbox_mode", "workspace-write")
+        if sandbox_mode == "read-only":
+            return self._finish(
+                PermissionResult.deny(
+                    f"Sandbox is read-only; modifying {path} is not allowed.",
+                    reason="sandbox_read_only",
+                ),
+                context,
+                name,
+                path,
+                "write",
+            )
+        # 写边界用 dev+ino containment，能识别 8.3 短名、大小写别名与目录联接
+        outside = (
+            False
+            if sandbox_mode == "danger-full-access"
+            else not is_path_under(path, write_roots)
+        )
         if outside and self._write_blocked(context):
             return self._finish(
                 PermissionResult.deny(
@@ -466,7 +485,15 @@ class PermissionManager:
             trusted_python=self.trusted_python,
         )
         roots = context.roots()
+        sandbox_mode = getattr(context, "sandbox_mode", "workspace-write")
         decision_reason = analysis.reason
+
+        danger = catastrophicCommand(analysis.command)
+        if danger is not None:
+            return PermissionResult.deny(
+                f"Refusing to run a destructive command ({danger}): {analysis.head}",
+                reason="dangerous_command",
+            )
 
         def finish(result: PermissionResult) -> PermissionResult:
             if result.needs_approval and context.permission_mode == "auto":
@@ -501,6 +528,8 @@ class PermissionManager:
             target = expand_path(raw, context.cwd)
             if escapes_working_directory(target, roots):
                 outside_paths.append(raw)
+        if sandbox_mode == "danger-full-access":
+            outside_paths = []
         if outside_paths:
             if self._read_blocked(context):
                 return finish(
@@ -519,6 +548,16 @@ class PermissionManager:
                 cd_outside = True
                 decision_reason = "cd_outside_roots"
                 break
+        if sandbox_mode == "danger-full-access":
+            cd_outside = False
+
+        if sandbox_mode == "read-only" and not analysis.read_only:
+            return finish(
+                PermissionResult.deny(
+                    f"Sandbox is read-only; running this command is not allowed: {analysis.head}",
+                    reason="sandbox_read_only",
+                )
+            )
 
         if context.is_plan_mode and not analysis.read_only:
             return finish(
