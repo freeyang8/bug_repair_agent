@@ -24,6 +24,13 @@ from .boundary import (
     sensitiveReason,
 )
 from .config import bypassAllowed, defaultsFromEnv, envList, truthy
+from .errors import WorkspaceError
+from .registry import (
+    WorkspaceActiveSessionError,
+    WorkspaceRecord,
+    WorkspaceRegistry,
+    WorkspaceUnknownSessionError,
+)
 from .context import (
     DIRECTORY_SOURCES,
     TRUST_STATUSES,
@@ -36,7 +43,6 @@ from .manager import (
     LOCAL_SETTINGS_PATH,
     PROJECT_SETTINGS_PATH,
     WorkspaceDefaults,
-    WorkspaceError,
     WorkspaceManager,
     readLocalSettings,
     readProjectSettings,
@@ -83,12 +89,16 @@ __all__ = [
     "WorkspaceDirectoryEntry",
     "WorkspacePermissions",
     "directory_entry",
-    # manager
+    # manager / registry
     "LOCAL_SETTINGS_PATH",
     "PROJECT_SETTINGS_PATH",
+    "WorkspaceActiveSessionError",
     "WorkspaceDefaults",
     "WorkspaceError",
     "WorkspaceManager",
+    "WorkspaceRecord",
+    "WorkspaceRegistry",
+    "WorkspaceUnknownSessionError",
     "readLocalSettings",
     "readProjectSettings",
     # paths

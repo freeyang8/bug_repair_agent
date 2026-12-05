@@ -12,6 +12,47 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 
+def fully_qualified_path(path) -> bool:
+    """是否是不依赖进程 cwd 的绝对路径。
+
+    Windows 上 `C:work` 这种 drive-relative 拼写不是 fully qualified；
+    UNC（`\\\\server\\share`）与普通盘符绝对路径是。
+    """
+    text = "" if path is None else str(path).strip()
+    if not text or "\x00" in text:
+        return False
+    candidate = Path(text)
+    if not candidate.is_absolute():
+        return False
+    if os.name == "nt":
+        drive, _tail = os.path.splitdrive(text)
+        return bool(drive)
+    return True
+
+
+def realpath_normalize(path) -> Path:
+    """Workspace 身份的唯一 canon：绝对路径 → realpath。
+
+    相对路径、drive-relative 拼写直接拒绝；路径不存在时由调用方 stat 后拒绝。
+    """
+    if not fully_qualified_path(path):
+        raise ValueError(f"Workspace path is not fully qualified: {path!r}")
+    return Path(os.path.realpath(str(path)))
+
+
+def default_workspace_title(path, *, canonical: bool = True) -> str:
+    """默认标题取路径最后一段；根路径取根拼写。"""
+    target = Path(os.path.realpath(str(path))) if canonical else Path(str(path))
+    text = str(target).rstrip("\\/")
+    if not text:
+        return str(target)
+    name = os.path.basename(text)
+    if name:
+        return name
+    drive, tail = os.path.splitdrive(str(target))
+    return drive + (tail or os.sep)
+
+
 def expand_path(file_path, cwd=None) -> Path:
     """空路径回落到 cwd；相对路径拼 cwd；结果做 abspath（不解析符号链接）。"""
     base = Path(cwd).expanduser() if cwd is not None else Path.cwd()
@@ -61,6 +102,49 @@ def is_within(path, roots: Sequence) -> bool:
         if target.startswith(base + os.sep) or target.startswith(base + "/"):
             return True
     return False
+
+
+def _file_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        info = os.stat(str(path))
+    except OSError:
+        return None
+    return (int(info.st_dev), int(info.st_ino))
+
+
+def is_path_under(path, roots: Sequence) -> bool:
+    """写围栏用的 containment：lexical 快路径 + 文件身份回退。
+
+    字符串前缀无法识别 Windows 8.3 短名、大小写别名与目录联接；
+    lexical 判断失败时，沿目标已存在的祖先向上走，用 `dev + ino`
+    判断它是否与某个根（或其真实路径）是同一个文件系统对象。
+    """
+    if not roots:
+        return False
+    absolute = Path(os.path.abspath(str(path)))
+    # 1) lexical + realpath 快路径
+    if is_within(absolute, roots):
+        return True
+    try:
+        if is_within(canonical_for_write(absolute), roots):
+            return True
+    except Exception:  # noqa: BLE001 - 回退到文件身份比较
+        pass
+
+    # 2) 文件身份回退：目标可能还不存在，从最近存在的祖先开始
+    root_ids = {_file_identity(Path(os.path.realpath(str(root)))) for root in roots}
+    root_ids.discard(None)
+    if not root_ids:
+        return False
+    ancestor = nearest_existing_ancestor(absolute)
+    while True:
+        identity = _file_identity(Path(os.path.realpath(str(ancestor))))
+        if identity in root_ids:
+            return True
+        parent = ancestor.parent
+        if parent == ancestor:
+            return False
+        ancestor = parent
 
 
 def escapes_working_directory(path, roots: Sequence) -> bool:
