@@ -57,6 +57,24 @@ def test_ui_has_workspace_registry_and_file_browser():
     assert ".file-preview-body" in css
 
 
+def test_ui_has_interrupt_and_progress_controls():
+    js = (server.WEB_DIR / "app.js").read_text(encoding="utf-8")
+    css = (server.WEB_DIR / "style.css").read_text(encoding="utf-8")
+    html = (server.WEB_DIR / "index.html").read_text(encoding="utf-8")
+
+    assert 'id="runStatus"' in html
+    assert 'id="runStop"' in html
+    assert 'id="runResume"' in html
+    assert "/progress" in js
+    assert "/stop" in js
+    assert "/resume" in js
+    assert ".run-status" in css
+    assert ".run-event" in css
+    # 点新会话不应立刻创建空会话身份
+    assert "function newChat()" in js
+    assert "async function ensureSession()" in js
+
+
 def test_sessions_lists_saved_session(tmp_path, monkeypatch):
     monkeypatch.setattr(session_store, "SESSIONS_DIR", tmp_path)
     payload = [

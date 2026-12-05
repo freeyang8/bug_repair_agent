@@ -475,7 +475,16 @@ def recordCheckpoint(session_id: str, kind: str, path: str, message_count: int) 
     )
 
 
-def recordTurnEnd(ctx: LogContext, *, duration_ms: int, message_count: int) -> None:
+def recordTurnEnd(
+    ctx: LogContext,
+    *,
+    duration_ms: int,
+    message_count: int,
+    outcome: str = "success",
+    error_code: str | None = None,
+) -> None:
+    """写 turn 结尾。默认 success；中断时用 outcome='aborted' 保留同一套平衡日志。"""
+    success = outcome == "success"
     recordTranscript(
         ctx.session_id or "",
         {
@@ -484,24 +493,31 @@ def recordTurnEnd(ctx: LogContext, *, duration_ms: int, message_count: int) -> N
                 "event": "end",
                 "turn_id": ctx.turn_id,
                 "trace_id": ctx.trace_id,
-                "outcome": "success",
+                "outcome": outcome,
+                "error_code": error_code,
                 "duration_ms": duration_ms,
                 "message_count": message_count,
             },
         },
     )
     logForDebugging(
-        "turn finished",
-        {"level": "info", "category": "turn"},
+        "turn finished" if success else f"turn ended outcome={outcome}",
+        {"level": "info" if success else "warn", "category": "turn"},
         session_id=ctx.session_id,
         turn_id=ctx.turn_id,
         trace_id=ctx.trace_id,
         duration_ms=duration_ms,
-        outcome="success",
+        outcome=outcome,
+        error_code=error_code,
     )
     emit(
-        "turn_succeeded",
-        {"duration_ms": duration_ms, "message_count": message_count, "success": True},
+        "turn_succeeded" if success else "turn_failed",
+        {
+            "duration_ms": duration_ms,
+            "message_count": message_count,
+            "success": success,
+            "error_code": error_code,
+        },
     )
     _flush()
 

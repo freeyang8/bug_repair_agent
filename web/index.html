@@ -115,6 +115,17 @@
       </div>
 
       <div class="composer-wrap">
+        <div class="run-status" id="runStatus" hidden>
+          <div class="run-head">
+            <span class="run-dot" id="runDot"></span>
+            <span class="run-activity" id="runActivity">正在思考…</span>
+            <span class="run-timer" id="runTimer"></span>
+            <button type="button" class="pbtn run-stop" id="runStop" hidden>停止</button>
+            <button type="button" class="pbtn primary run-resume" id="runResume" hidden>继续</button>
+            <button type="button" class="icon-btn run-dismiss" id="runDismiss" hidden title="隐藏">×</button>
+          </div>
+          <ul class="run-events" id="runEvents"></ul>
+        </div>
         <div class="approvals" id="approvals" hidden></div>
         <form class="composer" id="composer">
           <textarea id="input" rows="1" placeholder="描述你想要修复的问题，/ 调用指令，@ 文件或对话"></textarea>

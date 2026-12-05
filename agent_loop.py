@@ -61,6 +61,7 @@ TASK_REMINDER = (
 _workspace_prompt_provider = None
 _shell_notification_provider = None
 _subagent_notification_provider = None
+_cancel_provider = None
 
 
 def setWorkspacePromptProvider(provider) -> None:
@@ -79,6 +80,22 @@ def setSubagentNotificationProvider(provider) -> None:
     """注册"自上次取走以来完成的后台子代理"提供者；取走即清空。"""
     global _subagent_notification_provider
     _subagent_notification_provider = provider
+
+
+def setCancelProvider(provider) -> None:
+    """注册"当前轮是否已被要求停止"的提供者（由 server 装配）。"""
+    global _cancel_provider
+    _cancel_provider = provider
+
+
+def _cancelRequested() -> bool:
+    provider = _cancel_provider
+    if provider is None:
+        return False
+    try:
+        return bool(provider())
+    except Exception:  # noqa: BLE001 - 取消检查失败不能影响对话
+        return False
 
 
 def _drainNotifications(provider) -> list[dict]:
@@ -181,6 +198,7 @@ app = build_agent_graph(
     cwd_provider=_runtime_cwd,
     default_max_turns=DEFAULT_MAX_TURNS,
     block_cap=STOP_HOOK_BLOCK_CAP,
+    cancel_provider=_cancelRequested,
 )
 
 # ========== 7. 运行测试 ==========

@@ -73,6 +73,26 @@ def test_create_workspace_and_duplicate_returns_same(client, dirs):
     assert missing.status_code == 404
 
 
+def test_workspace_count_ignores_sessions_without_messages(client, dirs):
+    workspace = _default_workspace(client)
+    created = client.post("/sessions", json={"workspace_id": workspace["id"]}).json()
+
+    listed = next(
+        item
+        for item in client.get("/workspaces").json()["workspaces"]
+        if item["id"] == workspace["id"]
+    )
+    assert listed["session_ids"] == []  # 只创建身份、没有对话，不计入工作区
+
+    _write_session_file(created["session_id"])
+    listed = next(
+        item
+        for item in client.get("/workspaces").json()["workspaces"]
+        if item["id"] == workspace["id"]
+    )
+    assert listed["session_ids"] == [created["session_id"]]
+
+
 def test_create_session_in_workspace_and_filter_sessions(client, dirs):
     workspace_id = _default_workspace(client)["id"]
     created = client.post("/sessions", json={"workspace_id": workspace_id})

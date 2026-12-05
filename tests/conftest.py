@@ -131,6 +131,16 @@ def _isolated_shell_runtime(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolated_session_runtime():
+    """会话运行态是进程内单例：逐测试清空，避免上一轮的停止信号串线。"""
+    import session_runtime
+
+    session_runtime.RUNS.resetForTests()
+    yield
+    session_runtime.RUNS.resetForTests()
+
+
+@pytest.fixture(autouse=True)
 def _isolated_tool_runtime():
     """工具运行时的进程级状态（读状态/锁/历史/暂存/钩子）逐测试复位。"""
     import tool_runtime
