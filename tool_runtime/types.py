@@ -26,6 +26,9 @@ class ToolContext:
     restricted: bool = False
     session_id: str | None = None
     turn_id: str | None = None
+    # 子代理嵌套深度：0 = 主代理。context 是唯一随调用链传播且 replace() 可复制的机制，
+    # 所以深度放在这里，而不是另开全局状态。
+    subagent_depth: int = 0
     features: frozenset[str] = frozenset()
     saves_text_as_sent: bool = False
     original_cwd: Path | None = None

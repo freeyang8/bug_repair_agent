@@ -63,7 +63,6 @@ def tool_ok(query: str) -> str:
     """正常返回的工具"""
     return f"ok:{query}"
 
-
 @tool
 def tool_bad(query: str) -> str:
     """总是抛异常的工具"""
@@ -71,6 +70,38 @@ def tool_bad(query: str) -> str:
 
 
 TOOLS = [tool_ok, tool_bad]
+
+
+class ScriptedChatModel(BaseChatModel):
+    """按 script 顺序逐次输出；脚本用完后重复最后一条。
+
+    script 里放 Exception 实例表示"这次调用抛异常"，用来验证失败路径。
+    bound 记录 bind_tools 收到的工具名，用来断言子代理的工具 allowlist。
+    """
+
+    script: list = Field(default_factory=list)
+    calls: int = 0
+    seen: list = Field(default_factory=list)
+    bound: list = Field(default_factory=list)
+
+    def bind_tools(self, tools, **kwargs):
+        self.bound = [tool.name for tool in tools]
+        return self
+
+    @property
+    def _llm_type(self) -> str:
+        return "scripted"
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        self.seen.append(list(messages))
+        if not self.script:
+            raise RuntimeError("ScriptedChatModel has an empty script")
+        index = min(self.calls, len(self.script) - 1)
+        self.calls += 1
+        message = self.script[index]
+        if isinstance(message, Exception):
+            raise message
+        return ChatResult(generations=[ChatGeneration(message=message)])
 
 
 def build_app(model: FakeChatModel, tools=None):
