@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import shlex
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
@@ -108,6 +109,8 @@ class PermissionManager:
         sensitive_patterns: Iterable[str] | None = None,
         content_policies: Iterable[Callable] = (),
         test_runs_read_only: bool = False,
+        trusted_python: bool = False,
+        delete_allow_root: str | None = None,
     ) -> None:
         if mode not in PERMISSION_MODES:
             raise ValueError(f"unknown permission mode: {mode!r}")
@@ -116,6 +119,10 @@ class PermissionManager:
         # 只读测试（`pytest tests/...` / `python -m pytest tests/...`）是否免审批。
         # 默认关闭：真实会话里有审批通道，跑测试仍然要问；评测（无审批通道）才打开。
         self.test_runs_read_only = bool(test_runs_read_only)
+        # 评测里允许 `python -c` 做 import/版本探测；默认关闭（代码本身可写文件）。
+        self.trusted_python = bool(trusted_python)
+        # 评测里允许删除该根下的临时文件；None 表示不开放（真实会话保持默认审批）。
+        self.delete_allow_root = str(delete_allow_root) if delete_allow_root else None
         self.restricted = bool(restricted)
         self.block_reads_outside = bool(block_reads_outside)
         self.block_writes_outside = bool(block_writes_outside)
@@ -452,7 +459,12 @@ class PermissionManager:
         """
         from shell_runtime import classify
 
-        analysis = classify(command, context.cwd, test_runs=self.test_runs_read_only)
+        analysis = classify(
+            command,
+            context.cwd,
+            test_runs=self.test_runs_read_only,
+            trusted_python=self.trusted_python,
+        )
         roots = context.roots()
         decision_reason = analysis.reason
 
@@ -527,10 +539,18 @@ class PermissionManager:
         if allow_rule is not None and analysis.forbidden is None:
             tail = analysis.segments[1:]
             if all(
-                classify(item, context.cwd, test_runs=self.test_runs_read_only).read_only
+                classify(
+                    item,
+                    context.cwd,
+                    test_runs=self.test_runs_read_only,
+                    trusted_python=self.trusted_python,
+                ).read_only
                 for item in tail
             ):
                 return finish(PermissionResult.allow(reason="allow_rule"))
+
+        if self.delete_allow_root and self._workspaceDeleteAllowed(analysis, context):
+            return finish(PermissionResult.allow(reason="workspace_delete"))
 
         if context.permission_mode == "bypassPermissions":
             return finish(PermissionResult.allow(reason="bypass"))
@@ -553,6 +573,72 @@ class PermissionManager:
                 reason="default_command",
             )
         )
+
+    def _workspaceDeleteAllowed(self, analysis, context: ToolContext) -> bool:
+        """评测专用：只允许删除 delete_allow_root 下、显式列出的临时路径。
+
+        条件缺一不可：结构上没有危险重定向/后台；每段要么是只读命令，要么是简单 rm；
+        rm 的目标与 cd 的落点都在删除根内；不允许 glob、`.`、`..`。
+        """
+        from shell_runtime import classify
+        from shell_runtime.classify import removeTargets
+
+        if analysis.forbidden:
+            return False
+        base = Path(str(self.delete_allow_root)).expanduser().absolute()
+        try:
+            base_resolved = base.resolve()
+        except OSError:
+            return False
+
+        def inside(path: Path, *, allow_equal: bool = False) -> bool:
+            try:
+                target = path.resolve()
+            except OSError:
+                return False
+            if target == base_resolved:
+                return allow_equal
+            try:
+                target.relative_to(base_resolved)
+            except ValueError:
+                return False
+            return True
+
+        current = Path(context.cwd)
+        removes = 0
+        for segment in analysis.segments:
+            targets = removeTargets(segment)
+            if targets is not None:
+                removes += 1
+                for item in targets:
+                    if item in (".", "..", "-") or any(ch in item for ch in "*?[]"):
+                        return False
+                    if not inside(expand_path(item, current)):
+                        return False
+                continue
+
+            try:
+                parts = shlex.split(segment, posix=True)
+            except ValueError:
+                return False
+            if parts and parts[0] == "cd":
+                target = parts[1] if len(parts) > 1 else "~"
+                if target == "-":
+                    return False
+                candidate = expand_path(target, current)
+                if not inside(candidate, allow_equal=True):
+                    return False
+                current = candidate
+                continue
+
+            if not classify(
+                segment,
+                current,
+                test_runs=self.test_runs_read_only,
+                trusted_python=self.trusted_python,
+            ).read_only:
+                return False
+        return removes > 0
 
     def _match_command_rule(
         self,

@@ -136,3 +136,43 @@ def test_test_run_switch_still_respects_roots(tmp_path):
     result = check(manager, "cd /tmp && python -m pytest tests/test_x.py", ctx(tmp_path))
     assert result.needs_approval
     assert result.reason == "cd_outside_roots"
+
+
+# ---------------------------------------------------------------- 评测专用放行
+
+
+def test_trusted_python_switch_allows_inline_probe(tmp_path):
+    result = check(
+        PermissionManager(trusted_python=True),
+        'python -c "import flask"',
+        ctx(tmp_path),
+    )
+    assert result.allowed
+    assert result.reason == "read_only"
+
+
+def test_workspace_delete_allows_only_listed_paths_under_root(tmp_path):
+    base = tmp_path / "eval_workspace"
+    scratch = base / "swebench" / "x" / "repo" / "_scratch"
+    scratch.mkdir(parents=True)
+    manager = PermissionManager(delete_allow_root=str(base))
+
+    allowed = check(manager, "cd eval_workspace/swebench/x/repo && rm -rf _scratch", ctx(tmp_path))
+    assert allowed.allowed
+    assert allowed.reason == "workspace_delete"
+
+    # 仓库源码不在允许删除的临时路径里
+    assert check(manager, "rm -rf src", ctx(tmp_path)).needs_approval
+    # 不用 glob 扩大删除范围
+    assert check(
+        manager, "cd eval_workspace/swebench/x/repo && rm -rf *", ctx(tmp_path)
+    ).needs_approval
+    # 删除根之外仍然要审批
+    assert check(manager, "rm -rf /tmp/other", ctx(tmp_path)).needs_approval
+
+
+def test_workspace_delete_is_off_by_default(tmp_path):
+    base = tmp_path / "eval_workspace"
+    (base / "scratch").mkdir(parents=True)
+    result = check(PermissionManager(), f"rm -rf {base / 'scratch'}", ctx(tmp_path))
+    assert result.needs_approval  # 真实会话保持默认审批

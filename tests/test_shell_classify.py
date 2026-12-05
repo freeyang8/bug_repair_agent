@@ -2,6 +2,7 @@
 import pytest
 
 from shell_runtime import classify, extractPaths, splitSegments
+from shell_runtime.classify import removeTargets
 
 
 @pytest.mark.parametrize(
@@ -25,6 +26,12 @@ from shell_runtime import classify, extractPaths, splitSegments
         "git stash list",
         "git remote -v",
         "git config --get user.name",
+        "git -C repo log --all",
+        "git -C repo status --short",
+        "cat a.txt | sed -n '1,5p'",
+        "ls -la 2>/dev/null",
+        "pip list | grep flask",
+        "pip show flask",
     ],
 )
 def test_read_only_commands(command):
@@ -59,6 +66,9 @@ def test_read_only_commands(command):
         ("FOO=1 ls", "env_assignment"),
         ("tee out.txt", "not_read_only"),
         ("xargs rm", "not_read_only"),
+        ("sed -i 's/a/b/' a.txt", "sed_in_place"),
+        ("sed -ni '1p' a.txt", "sed_in_place"),
+        ("pip install flask", "not_read_only:pip"),
     ],
 )
 def test_non_read_only_commands(command, fragment):
@@ -191,3 +201,22 @@ def test_real_redirect_next_to_fd_dup_is_still_forbidden():
     analysis = classify("ls 2>&1 > out.txt")
     assert analysis.read_only is False
     assert analysis.forbidden == "redirect"
+
+
+def test_dev_null_redirect_is_not_dangerous():
+    assert classify("ls -la 2>/dev/null").read_only is True
+    assert classify("cat a.txt > /dev/null").read_only is True
+    assert classify("cat a.txt 2>NUL").read_only is True
+
+
+def test_trusted_python_inline_requires_switch():
+    assert classify('python -c "import flask"').read_only is False
+    assert classify('python -c "import flask"', trusted_python=True).read_only is True
+    assert classify('cd repo && python -c "import flask"', trusted_python=True).read_only is True
+
+
+def test_remove_targets_parses_simple_rm():
+    assert removeTargets("rm -rf _scratch") == ["_scratch"]
+    assert removeTargets("rm -f a.txt b.txt") == ["a.txt", "b.txt"]
+    assert removeTargets("sed -n 1p a.txt") is None
+    assert removeTargets("rm --no-preserve-root /") is None

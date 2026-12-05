@@ -114,6 +114,9 @@ def _add_python_rule():
         for rule in rules:
             agent_loop.TOOL_RUNTIME.permissions.add_rule(rule)
         agent_loop.TOOL_RUNTIME.permissions.test_runs_read_only = True
+        # 评测没有审批通道：只读探测命令与 eval_workspace 内的临时文件删除按放行处理。
+        agent_loop.TOOL_RUNTIME.permissions.trusted_python = True
+        agent_loop.TOOL_RUNTIME.permissions.delete_allow_root = str(ROOT / "eval_workspace")
         return rules
     except Exception as exc:  # noqa: BLE001
         print(f"[swebench] 放行 python 命令失败：{type(exc).__name__}: {exc}", file=sys.stderr)
@@ -127,6 +130,8 @@ def _remove_python_rule(rules) -> None:
         import agent_loop
 
         agent_loop.TOOL_RUNTIME.permissions.test_runs_read_only = False
+        agent_loop.TOOL_RUNTIME.permissions.trusted_python = False
+        agent_loop.TOOL_RUNTIME.permissions.delete_allow_root = None
         for rule in rules:
             try:
                 agent_loop.TOOL_RUNTIME.permissions.rules.remove(rule)
