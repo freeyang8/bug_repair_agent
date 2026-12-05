@@ -13,12 +13,17 @@ import json
 import os
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import Iterable, Sequence
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATASET_NAME = "SWE-bench/SWE-bench_Lite"
 DEFAULT_MODEL_NAME = "deepseek-flash-agent"
+
+# 克隆重试：DNS/网络抖动时同一轮内的两次尝试会一起失败，分轮退避重试更稳
+CLONE_ROUNDS = 3
+CLONE_RETRY_DELAY_S = 2.0
 
 
 def loadInstances(
@@ -114,14 +119,21 @@ def prepareRepo(instance: dict, dest: str | Path, proxy: str | None = None) -> P
         (["git", "clone", "--quiet", url, str(target)], 300),
     ]
     last_error = ""
-    for attempt, timeout in attempts:
-        if target.exists():
-            force_rmtree(target)
-        result = _run(attempt, env=env, timeout=timeout)
-        if result.returncode == 0:
+    cloned = False
+    for round_index in range(CLONE_ROUNDS):
+        for attempt, timeout in attempts:
+            if target.exists():
+                force_rmtree(target)
+            result = _run(attempt, env=env, timeout=timeout)
+            if result.returncode == 0:
+                cloned = True
+                break
+            last_error = (result.stderr or result.stdout or "").strip()[-800:]
+        if cloned:
             break
-        last_error = (result.stderr or result.stdout or "").strip()[-800:]
-    else:
+        if round_index < CLONE_ROUNDS - 1:
+            time.sleep(CLONE_RETRY_DELAY_S * (round_index + 1))
+    if not cloned:
         raise RuntimeError(f"git clone 失败：{last_error}")
 
     checkout = _run(

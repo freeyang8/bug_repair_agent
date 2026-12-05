@@ -260,3 +260,65 @@ def test_prepend_python_path_is_restorable(tmp_path, monkeypatch):
     assert os.environ["PATH"].split(os.pathsep)[0] == str(tmp_path)
     runner._restorePythonPath(old)
     assert os.environ["PATH"] == "C:/existing"
+
+
+# ---------------------------------------------------------------- 克隆重试
+
+
+def test_prepare_repo_retries_transient_clone_failures(tmp_path, monkeypatch):
+    instance = {"repo": "pallets/flask", "base_commit": "0123456789abcdef"}
+    target = tmp_path / "repo"
+    clone_calls: list[list[str]] = []
+    sleeps: list[float] = []
+
+    def fake_run(cmd, *, env=None, timeout=600):
+        parts = [str(part) for part in cmd]
+        if parts[1:2] == ["clone"]:
+            clone_calls.append(parts)
+            if len(clone_calls) < 3:
+                return SimpleNamespace(
+                    returncode=1,
+                    stdout="",
+                    stderr="fatal: unable to access ... Could not resolve host: github.com",
+                )
+            target.mkdir(parents=True, exist_ok=True)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "checkout" in parts:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "rev-parse" in parts:
+            return SimpleNamespace(
+                returncode=0, stdout=instance["base_commit"] + "\n", stderr=""
+            )
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(adapter, "_run", fake_run)
+    monkeypatch.setattr(adapter.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    assert adapter.prepareRepo(instance, target) == target
+    assert len(clone_calls) == 3  # 第一轮两次尝试全失败，第二轮第一次成功
+    assert sleeps == [adapter.CLONE_RETRY_DELAY_S]
+
+
+def test_prepare_repo_raises_after_all_clone_retries(tmp_path, monkeypatch):
+    instance = {"repo": "pallets/flask", "base_commit": "0123456789abcdef"}
+    clone_calls: list[list[str]] = []
+
+    def fake_run(cmd, *, env=None, timeout=600):
+        parts = [str(part) for part in cmd]
+        if parts[1:2] == ["clone"]:
+            clone_calls.append(parts)
+        return SimpleNamespace(
+            returncode=1, stdout="", stderr="Could not resolve host: github.com"
+        )
+
+    monkeypatch.setattr(adapter, "_run", fake_run)
+    monkeypatch.setattr(adapter.time, "sleep", lambda seconds: None)
+
+    try:
+        adapter.prepareRepo(instance, tmp_path / "repo")
+    except RuntimeError as exc:
+        assert "git clone 失败" in str(exc)
+    else:  # pragma: no cover - 失败路径必须抛错
+        raise AssertionError("prepareRepo should raise after all clone retries")
+
+    assert len(clone_calls) == adapter.CLONE_ROUNDS * 2
