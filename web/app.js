@@ -414,7 +414,23 @@
     return String(content);
   }
 
-  function messageNode(message) {
+  function toolCallNode(call) {
+    const box = document.createElement('div');
+    box.className = 'tool-call';
+    const label = document.createElement('div');
+    label.className = 'tool-label';
+    label.textContent = `调用工具 ${(call && call.name) || '未知'}`;
+    const block = document.createElement('div');
+    block.className = 'tool-block';
+    block.textContent = JSON.stringify((call && call.args) || {}, null, 2);
+    block.addEventListener('click', () => block.classList.toggle('is-open'));
+    box.append(label, block);
+    return box;
+  }
+
+  // callNames：tool_call_id → 工具名，给没有自带 name 的结果行兜底
+  function messageNode(message, callNames) {
+    const names = callNames || new Map();
     if (message.role === 'human') {
       const wrap = document.createElement('div');
       wrap.className = 'msg user';
@@ -435,7 +451,8 @@
       body.className = 'body';
       const label = document.createElement('div');
       label.className = 'tool-label';
-      label.textContent = '工具返回';
+      const toolName = message.name || names.get(message.toolCallId) || '';
+      label.textContent = toolName ? `工具返回 · ${toolName}` : '工具返回';
       const block = document.createElement('div');
       block.className = 'tool-block';
       block.textContent = contentToText(message.content);
@@ -455,6 +472,12 @@
       return wrap;
     }
 
+    // 模型调工具的那一轮正文为空：要靠工具调用卡片把"做了什么"显示出来。
+    // 既没正文也没调用的消息（如中断残留）不留一行空图标。
+    const text = contentToText(message.content).trim();
+    const calls = message.toolCalls || [];
+    if (!text && !calls.length) return null;
+
     const wrap = document.createElement('div');
     wrap.className = 'msg assistant';
     const mark = document.createElement('div');
@@ -462,14 +485,25 @@
     mark.innerHTML = BUG_SVG;
     const body = document.createElement('div');
     body.className = 'body';
-    body.innerHTML = mdToHtml(contentToText(message.content));
+    if (text) body.innerHTML = mdToHtml(text);
+    calls.forEach((call) => body.appendChild(toolCallNode(call)));
     wrap.append(mark, body);
     return wrap;
   }
 
   function renderMessages() {
     messagesEl.innerHTML = '';
-    state.messages.forEach((message) => messagesEl.appendChild(messageNode(message)));
+    // 先登记全部调用的工具名，结果行可能排在调用的后面
+    const callNames = new Map();
+    state.messages.forEach((message) => {
+      (message.toolCalls || []).forEach((call) => {
+        if (call && call.id && call.name) callNames.set(call.id, call.name);
+      });
+    });
+    state.messages.forEach((message) => {
+      const node = messageNode(message, callNames);
+      if (node) messagesEl.appendChild(node);
+    });
   }
 
   function showTyping() {
@@ -506,7 +540,14 @@
     const data = await api(`/history/${encodeURIComponent(sessionId)}`);
     state.messages = (data.messages || [])
       .filter((m) => m.role !== 'system')
-      .map((m) => ({ role: m.role, content: contentToText(m.content) }));
+      .map((m) => ({
+        role: m.role,
+        content: contentToText(m.content),
+        // 工具调用与来源工具名要留住：这是中间步骤在界面上唯一的来源
+        toolCalls: Array.isArray(m.tool_calls) ? m.tool_calls : [],
+        name: m.name || '',
+        toolCallId: m.tool_call_id || '',
+      }));
     renderMessages();
     setEmpty(state.messages.length === 0);
     if (state.messages.length) scrollToBottom();
@@ -1401,7 +1442,7 @@
     updateSend();
     state.messages.push({ role: 'human', content: text });
     setEmpty(false);
-    messagesEl.appendChild(messageNode(state.messages[state.messages.length - 1]));
+    messagesEl.appendChild(messageNode(state.messages[state.messages.length - 1], new Map()));
     input.value = '';
     resizeInput();
     updateSend();

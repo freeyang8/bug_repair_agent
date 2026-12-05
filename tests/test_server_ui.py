@@ -87,6 +87,21 @@ def test_ui_has_interrupt_and_progress_controls():
     assert "async function ensureSession()" in js
 
 
+def test_ui_shows_tool_calls_between_messages():
+    """中间步骤要看得见：每轮工具调用有卡片，返回行带工具名，空轮不留空图标行。"""
+    js = (server.WEB_DIR / "app.js").read_text(encoding="utf-8")
+    css = (server.WEB_DIR / "style.css").read_text(encoding="utf-8")
+
+    assert "function toolCallNode(" in js
+    assert "调用工具" in js
+    assert "m.tool_calls" in js  # /history 给的调用不能在映射时丢掉
+    assert "m.tool_call_id" in js
+    assert "message.toolCalls" in js
+    assert "if (!text && !calls.length) return null;" in js
+    assert "工具返回 ·" in js
+    assert ".tool-call" in css
+
+
 def test_history_keeps_tool_calls_and_tool_names(tmp_path):
     """中间步骤不能丢：工具调用（名称 + 参数）与结果来源的工具名都要给前端。"""
     session_id = "history-tools"
