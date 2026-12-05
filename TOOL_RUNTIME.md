@@ -17,8 +17,10 @@ tool_runtime/
 ├── discovery.py      ToolSearch：关键词、select:、tool_reference、预算、曝光
 ├── paths.py          兼容层：路径实现已上移到 workspace/paths.py（唯一一份）
 ├── permissions.py    allow / ask / deny、敏感路径、符号链接、工作目录边界、内容感知
+├── danger.py         危险命令硬拦截（不依赖审批）
+├── quota.py          单文件上限与最小空闲空间
 ├── filestate.py      readFileState、writePermissionStash、路径级文件锁、文件历史
-├── write_txn.py      Write/Edit 共用写事务：锁 → 快照 → 读 → 查 → 写事务前复查 → 原子写
+├── write_txn.py      Write/Edit 共用写事务：锁 → 快照 → 读 → 查 → 写事务前复查 → 配额 → 原子写
 ├── hooks.py          PreToolUse / PostToolUse / PostToolUseFailure / PostToolBatch
 ├── dispatcher.py     统一调度：解析 → 校验 → 权限 → Hook → 执行 → 结果 → Transcript
 ├── results.py        结果预算、截断、超大结果持久化、tool_result 块
@@ -99,6 +101,23 @@ Tool Runtime 只调用 `agent_logging.recordTranscript / logForDebugging / redac
   `PermissionManager.rules`；文本语法与合并语义见 `PERMISSIONS.md`。
 - 最终落到 ask 的调用先过 PermissionRequest Hook，再进审批通道（HTTP + 前端卡片）；
   **超时即拒绝**。没有审批通道时返回 `permission_required`。
+
+沙箱模式（`ToolContext.sandbox_mode`，来自 `WorkspaceContext`）：
+
+- `read-only`：所有 mutation 工具与非只读命令直接拒绝，`bypassPermissions` 也不能绕过；
+- `workspace-write`（默认）：写边界 = 有效工作目录 + 追加目录 + runtime 额外写根；
+  根外仍按 deny/ask 规则与权限模式处理，敏感路径永远拒绝；
+- `danger-full-access`：不限制根边界，但敏感路径、叶子符号链接、plan 模式仍生效。
+
+写 containment 使用 `workspace.paths.is_path_under`：realpath 为准，
+lexical 在根内但 realpath 在根外一律拒绝；额外写根只对当前 live session 生效。
+
+危险命令硬拦截（`tool_runtime/danger.py`）不看审批：`rm -rf /`、`rm -rf ~`、
+`mkfs`、`dd of=/dev/*`、`format C:`、`shutdown/reboot`、`curl|bash` 等直接
+`dangerous_command`；普通 `rm -rf build` 仍走原有审批。
+
+写入配额（`tool_runtime/quota.py`）：单文件默认 128 MiB，写入后必须保留
+64 MiB 空闲；超限分别返回 `too_large` / `disk_full`，在原子写之前拒绝。
 
 权限模式：`default` / `acceptEdits`（默认，工作目录内自动接受编辑）/ `plan`（拒绝写入）/
 `dontAsk`（需要询问的一律拒绝）/ `auto`（根内等同 acceptEdits，其余 ask 交给分类器，
