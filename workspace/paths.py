@@ -113,36 +113,38 @@ def _file_identity(path: Path) -> tuple[int, int] | None:
 
 
 def is_path_under(path, roots: Sequence) -> bool:
-    """写围栏用的 containment：lexical 快路径 + 文件身份回退。
+    """写围栏用的 containment：realpath 为准，文件身份只做同对象确认。
 
-    字符串前缀无法识别 Windows 8.3 短名、大小写别名与目录联接；
-    lexical 判断失败时，沿目标已存在的祖先向上走，用 `dev + ino`
-    判断它是否与某个根（或其真实路径）是同一个文件系统对象。
+    关键规则：**lexical 在根内但 realpath 在根外 ⇒ 拒绝**。
+    不能沿 lexical 父目录向上找文件身份，否则 `root/link -> outside` 会
+    在走到 `root` 时误判为命中。根本身是符号链接时，先把根也解析成
+    真实路径再比较。
     """
     if not roots:
         return False
     absolute = Path(os.path.abspath(str(path)))
-    # 1) 真实路径快路径：lexical 在根内但 symlink 指向根外时必须继续判
+    canonical_roots: list[Path] = []
+    for root in roots:
+        try:
+            canonical_roots.append(Path(os.path.realpath(str(root))))
+        except OSError:
+            canonical_roots.append(Path(os.path.abspath(str(root))))
     try:
-        if is_within(canonical_for_write(absolute), roots):
-            return True
-    except Exception:  # noqa: BLE001 - 回退到文件身份比较
-        pass
-
-    # 2) 文件身份回退：目标可能还不存在，从最近存在的祖先开始
-    root_ids = {_file_identity(Path(os.path.realpath(str(root)))) for root in roots}
-    root_ids.discard(None)
-    if not root_ids:
+        canonical = canonical_for_write(absolute)
+    except Exception:  # noqa: BLE001
+        canonical = Path(os.path.realpath(str(absolute)))
+    if is_within(canonical, canonical_roots):
+        return True
+    # lexical 在根内但真实路径在根外：符号链接/Junction 逃逸
+    if is_within(absolute, roots):
         return False
-    ancestor = nearest_existing_ancestor(absolute)
-    while True:
-        identity = _file_identity(Path(os.path.realpath(str(ancestor))))
-        if identity in root_ids:
-            return True
-        parent = ancestor.parent
-        if parent == ancestor:
-            return False
-        ancestor = parent
+    # 目标本身与根本身是同一个文件系统对象（路径拼写差异）
+    identity = _file_identity(canonical)
+    if identity is not None:
+        for root in canonical_roots:
+            if _file_identity(root) == identity:
+                return True
+    return False
 
 
 def escapes_working_directory(path, roots: Sequence) -> bool:

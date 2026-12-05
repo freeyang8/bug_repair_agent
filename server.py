@@ -7,12 +7,13 @@ import json
 import os
 import threading
 import time
+import uuid
 from collections import defaultdict
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import FastAPI, Header, HTTPException, Query, Response
+from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -23,6 +24,7 @@ import compaction
 import session_store
 import token_management as tm
 import workspace
+from workspace import headers as session_headers
 from agent_loop import SYSTEM_PROMPT, TOOLS, TOOL_RUNTIME, app as agent, llm as agent_llm  # 导入即完成 load_dotenv + 编译图，仅一次
 from tool_runtime import PERMISSION_MODES, configureAutoClassifier, getAutoClassifier
 from tool_runtime.approval import ApprovalBroker, ApprovalError
@@ -33,6 +35,8 @@ WEB_DIR = Path(__file__).resolve().parent / "web"
 
 # 会话级工作空间管理器：lifespan 里创建，进程内唯一
 WORKSPACE: workspace.WorkspaceManager | None = None
+# 持久化 Workspace 注册表：项目分组与会话归属
+WORKSPACES: workspace.WorkspaceRegistry | None = None
 # 五层权限规则：user / project / local / cli / session
 RULE_STORE: RuleStore | None = None
 # 审批通道：ask 的唯一去处；超时即拒绝
@@ -51,9 +55,19 @@ def _workspace_prompt() -> str:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     """进程启动挂 Sink，退出时把三层日志尽量完整落盘。"""
-    global WORKSPACE, RULE_STORE, APPROVALS
+    global WORKSPACE, WORKSPACES, RULE_STORE, APPROVALS
     agent_logging.startup(model=MODEL_NAME)
-    WORKSPACE = workspace.WorkspaceManager(**workspace.defaultsFromEnv(WEB_DIR.parent))
+    defaults = workspace.defaultsFromEnv(WEB_DIR.parent)
+    manager = workspace.WorkspaceManager(**defaults)
+    registry = workspace.WorkspaceRegistry(
+        header_provider=manager.header_for_registry,
+        session_lister=manager.list_registry_sessions,
+        activity_provider=lambda sid: ["turn"] if _locks[sid].locked() else [],
+    )
+    manager.attach_registry(registry)
+    registry.initialize(default_directory=defaults["cwd"])
+    WORKSPACE = manager
+    WORKSPACES = registry
     TOOL_RUNTIME.workspace_manager = WORKSPACE
     # 规则文件坏 JSON 时这里直接抛错（startup 失败），不静默清空 deny 规则
     RULE_STORE = RuleStore(manager=TOOL_RUNTIME.permissions, cli_rules=cliRulesFromEnv())
@@ -107,6 +121,7 @@ async def lifespan(_: FastAPI):
         setShellNotificationProvider(None)
         setSubagentNotificationProvider(None)
         WORKSPACE = None
+        WORKSPACES = None
         RULE_STORE = None
         APPROVALS = None
         configureAutoClassifier()
@@ -229,6 +244,11 @@ class ChatRequest(BaseModel):
     message: str = Field(min_length=1)
 
 
+class CreateSessionRequest(BaseModel):
+    workspace_id: str | None = None
+    cwd: str | None = None
+
+
 @api.post("/chat")
 def chat(
     req: ChatRequest,
@@ -240,6 +260,13 @@ def chat(
     compaction_info = None
     try:
         with _locks[req.session_id]:  # 同一会话串行执行，防状态互相覆盖
+            # 有效工作目录失效且原始项目也缺失时，每个 turn 都拒绝（包括纯聊天）
+            if WORKSPACE is not None:
+                try:
+                    WORKSPACE.ensure_working_directory(req.session_id)
+                    _reload_rules(req.session_id)
+                except workspace.WorkspaceError as error:
+                    _raise_workspace_error(error)
             # 每轮开始前：微压缩 → 重算 Token → 阈值处置（阻断 → 422，不调用模型）
             try:
                 compaction_info = compaction.beforeTurn(req.session_id)
@@ -481,17 +508,120 @@ def _sessionSummary(path: Path) -> dict | None:
     }
 
 
+def _workspaceIndex() -> tuple[dict[str, dict], dict[str, int], set[str]]:
+    """session_id -> workspace 描述 / pin 顺序 / 归档集合。"""
+    registry = WORKSPACES
+    by_session: dict[str, dict] = {}
+    pin_order: dict[str, int] = {}
+    archived: set[str] = set()
+    if registry is None:
+        return by_session, pin_order, archived
+    for workspace in registry.describe():
+        for session_id in workspace["session_ids"]:
+            by_session[session_id] = workspace
+    for index, session_id in enumerate(registry.pinned_session_ids):
+        pin_order[session_id] = index
+    archived = set(registry.archived_session_ids)
+    return by_session, pin_order, archived
+
+
+@api.post("/sessions")
+def create_session(req: CreateSessionRequest):
+    """创建会话身份：workspace_id 与 cwd 互斥，默认落在部署默认目录。"""
+    if req.workspace_id and req.cwd:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error_code": "invalid_request",
+                "message": "workspace_id and cwd are mutually exclusive.",
+            },
+        )
+    registry = WORKSPACES
+    target = None
+    workspace_id = (req.workspace_id or "").strip()
+    if workspace_id:
+        if registry is None:
+            raise HTTPException(status_code=503, detail={"error_code": "registry_unavailable"})
+        record = registry.get(workspace_id)
+        if record is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"error_code": "workspace_not_found", "message": "Unknown workspace."},
+            )
+        target = Path(record.path)
+    elif req.cwd:
+        requested = str(req.cwd).strip()
+        if not Path(requested).is_absolute():
+            raise HTTPException(
+                status_code=400,
+                detail={"error_code": "invalid_path", "message": "cwd must be an absolute path."},
+            )
+        target = workspace.expand_path(requested)
+        if not target.is_dir():
+            raise HTTPException(
+                status_code=404,
+                detail={"error_code": "not_found", "message": f"Directory does not exist: {target}"},
+            )
+    session_id = uuid.uuid4().hex
+    if target is not None:
+        session_headers.ensure(session_id, target)
+    manager = _workspace_manager()
+    ctx = manager.context_for(session_id)
+    if workspace_id:
+        try:
+            ctx = manager.bind_session(session_id, workspace_id)
+        except workspace.WorkspaceError as error:
+            _raise_workspace_error(error)
+    agent_logging.recordSessionEvent(session_id, "started")
+    return {
+        "session_id": session_id,
+        "workspace_id": ctx.workspace_id,
+        "workspace_title": (
+            registry.get(ctx.workspace_id).title
+            if registry is not None and ctx.workspace_id and registry.get(ctx.workspace_id)
+            else ""
+        ),
+        "cwd": str(ctx.cwd),
+        "original_cwd": str(ctx.original_cwd),
+    }
+
+
 @api.get("/sessions")
-def list_sessions():
+def list_sessions(
+    workspace_id: str | None = Query(default=None),
+    include_archived: bool = Query(default=False),
+):
     directory = session_store.SESSIONS_DIR
+    by_session, pin_order, archived = _workspaceIndex()
     items: list[dict] = []
     if directory.exists():
         for path in directory.glob("*.json"):
             summary = _sessionSummary(path)
-            if summary is not None:
-                items.append(summary)
-    items.sort(key=lambda item: item["updated_at"], reverse=True)
-    return {"sessions": items}
+            if summary is None:
+                continue
+            sid = summary["session_id"]
+            workspace = by_session.get(sid)
+            summary["workspace_id"] = workspace["id"] if workspace else ""
+            summary["workspace_title"] = workspace["title"] if workspace else ""
+            summary["workspace_path"] = workspace["path"] if workspace else ""
+            summary["workspace_status"] = workspace["status"] if workspace else "ungrouped"
+            summary["pinned"] = sid in pin_order
+            summary["archived"] = sid in archived
+            if not include_archived and summary["archived"]:
+                continue
+            if workspace_id is not None and summary["workspace_id"] != workspace_id:
+                continue
+            items.append(summary)
+    pinned = sorted(
+        [item for item in items if item["pinned"]],
+        key=lambda item: pin_order.get(item["session_id"], 10**9),
+    )
+    unpinned = sorted(
+        [item for item in items if not item["pinned"]],
+        key=lambda item: item["updated_at"],
+        reverse=True,
+    )
+    return {"sessions": [*pinned, *unpinned]}
 
 
 # ========== 审批通道 ==========
@@ -558,6 +688,35 @@ class TrustRequest(BaseModel):
     status: str = Field(min_length=1)
 
 
+class WorkspaceCreateRequest(BaseModel):
+    path: str = Field(min_length=1)
+    title: str | None = None
+
+
+class WorkspaceRenameRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+
+
+class WorkspaceOrderRequest(BaseModel):
+    before_id: str | None = None
+
+
+class WorkspaceSessionRequest(BaseModel):
+    session_id: str = Field(min_length=1, max_length=64)
+
+
+class ArchiveSessionRequest(BaseModel):
+    stop_activity: bool = False
+
+
+class SandboxModeRequest(BaseModel):
+    mode: str = Field(min_length=1)
+
+
+class WritableRootRequest(BaseModel):
+    path: str = Field(min_length=1)
+
+
 _WORKSPACE_HTTP = {
     "not_authorized": 403,
     "sensitive_path": 403,
@@ -571,6 +730,25 @@ _WORKSPACE_HTTP = {
     "invalid_permission_mode": 400,
     "bypass_not_allowed": 403,
     "invalid_trust_status": 400,
+    "workspace_not_found": 404,
+    "session_not_found": 404,
+    "session_active": 409,
+    "session_archived": 409,
+    "workspace_cwd_mismatch": 409,
+    "invalid_session_cwd": 400,
+    "invalid_sandbox_mode": 400,
+    "registry_corrupt": 500,
+    "registry_unavailable": 503,
+    "working_directory_unavailable": 409,
+    "permission_denied": 403,
+    "not_readable": 403,
+    "outside_browse_roots": 403,
+    "workspace_file_outside": 403,
+    "not_text": 415,
+    "too_large": 413,
+    "not_a_regular_file": 400,
+    "search_failed": 400,
+    "workspace_file_unsupported": 400,
 }
 
 
@@ -578,6 +756,15 @@ def _workspace_manager() -> workspace.WorkspaceManager:
     if WORKSPACE is None:
         raise HTTPException(status_code=503, detail={"error_code": "workspace_unavailable", "message": "Workspace 未初始化"})
     return WORKSPACE
+
+
+def _registry() -> workspace.WorkspaceRegistry:
+    if WORKSPACES is None:
+        raise HTTPException(
+            status_code=503,
+            detail={"error_code": "registry_unavailable", "message": "Workspace registry 未初始化"},
+        )
+    return WORKSPACES
 
 
 def _raise_workspace_error(error: workspace.WorkspaceError):
@@ -605,8 +792,10 @@ def workspace_capabilities():
         "sandbox": caps.to_dict(),
         "shell": shell.capabilities() if shell is not None else {"enabled": False},
         "permission_modes": list(PERMISSION_MODES),
+        "sandbox_modes": list(workspace.SANDBOX_MODES),
         "bypass_allowed": workspace.bypassAllowed(),
         "trust_statuses": list(workspace.TRUST_STATUSES),
+        "browse_roots": [str(item) for item in workspace.browseRoots()],
         "sensitive_patterns": list(workspace.DEFAULT_SENSITIVE_PATTERNS),
         "project_settings_path": workspace.PROJECT_SETTINGS_PATH,
         "local_settings_path": workspace.LOCAL_SETTINGS_PATH,
@@ -621,12 +810,135 @@ def workspace_capabilities():
         ],
         "user_rules_path": str(RULE_STORE.user_path) if RULE_STORE is not None else "",
         "notes": [
-            "Workspace 边界与权限是应用层强制；当前平台没有可用的文件系统沙箱。",
+            "Workspace 边界与权限是应用层强制；文件工具在当前进程内读写，没有 OS 文件系统沙箱。",
+            "Bash 子进程在 Windows 上经 srt-win 沙箱；Linux / macOS 后端未实现。",
+            "有效工作目录只能由 Host 接口切换；Bash 的 cd 不会持久化，也不会移动写边界。",
             "项目级配置只在 trust=trusted 时采纳，且只能收紧限制。",
-            "追加目录必须显式授权，不能通过它绕过敏感路径。",
-            "项目层与 localSettings 只收 ask/deny；allow 一律忽略。",
+            "追加目录与额外写根必须显式授权，不能绕过敏感路径。",
+            "工作区文件视图只读，列表/搜索锚定有效工作目录，拒绝路径穿越与符号链接逃逸。",
         ],
     }
+
+
+@api.get("/workspaces")
+def list_workspaces():
+    registry = _registry()
+    return {
+        "workspaces": registry.describe(),
+        "archived_session_ids": list(registry.archived_session_ids),
+        "pinned_session_ids": list(registry.pinned_session_ids),
+        "default_workspace_id": registry.stateSnapshot()["defaultWorkspaceId"],
+    }
+
+
+@api.post("/workspaces")
+def create_workspace(req: WorkspaceCreateRequest):
+    registry = _registry()
+    try:
+        record = registry.create(req.path, req.title)
+    except workspace.WorkspaceError as error:
+        _raise_workspace_error(error)
+    workspace_id = registry.id_for_path(record.path)
+    return {
+        "id": workspace_id,
+        "path": record.path,
+        "title": record.title,
+        "session_ids": list(record.session_ids),
+        "status": registry.status(workspace_id),
+    }
+
+
+@api.patch("/workspaces/{workspace_id}")
+def rename_workspace(workspace_id: str, req: WorkspaceRenameRequest):
+    registry = _registry()
+    try:
+        record = registry.rename(workspace_id, req.title)
+    except workspace.WorkspaceError as error:
+        _raise_workspace_error(error)
+    return {
+        "id": workspace_id,
+        "path": record.path,
+        "title": record.title,
+        "status": registry.status(workspace_id),
+    }
+
+
+@api.delete("/workspaces/{workspace_id}")
+def delete_workspace(workspace_id: str):
+    registry = _registry()
+    deleted = registry.delete(workspace_id)
+    if not deleted:
+        raise HTTPException(
+            status_code=404,
+            detail={"error_code": "workspace_not_found", "message": "Unknown workspace."},
+        )
+    return {"deleted": True, "id": workspace_id}
+
+
+@api.post("/workspaces/{workspace_id}/insert-before")
+def reorder_workspace(workspace_id: str, req: WorkspaceOrderRequest):
+    registry = _registry()
+    try:
+        order = registry.insert_before(workspace_id, req.before_id)
+    except workspace.WorkspaceError as error:
+        _raise_workspace_error(error)
+    return {"workspace_ids": order}
+
+
+@api.post("/workspaces/{workspace_id}/sessions")
+def attach_workspace_session(workspace_id: str, req: WorkspaceSessionRequest):
+    _ensure_restored(req.session_id)
+    manager = _workspace_manager()
+    try:
+        ctx = manager.bind_session(req.session_id, workspace_id)
+    except workspace.WorkspaceError as error:
+        _raise_workspace_error(error)
+    return {
+        "session_id": req.session_id,
+        "workspace_id": ctx.workspace_id,
+        "cwd": str(ctx.cwd),
+        "original_cwd": str(ctx.original_cwd),
+    }
+
+
+@api.post("/sessions/{session_id}/archive")
+def archive_session(session_id: str, req: ArchiveSessionRequest | None = None):
+    registry = _registry()
+    try:
+        registry.archive_session(session_id, stop_activity=bool(req and req.stop_activity))
+    except workspace.WorkspaceError as error:
+        _raise_workspace_error(error)
+    return {"session_id": session_id, "archived": True}
+
+
+@api.post("/sessions/{session_id}/unarchive")
+def unarchive_session(session_id: str):
+    registry = _registry()
+    try:
+        registry.unarchive_session(session_id)
+    except workspace.WorkspaceError as error:
+        _raise_workspace_error(error)
+    return {"session_id": session_id, "archived": False}
+
+
+@api.post("/sessions/{session_id}/pin")
+def pin_session(session_id: str):
+    registry = _registry()
+    try:
+        registry.pin_session(session_id)
+    except workspace.WorkspaceError as error:
+        _raise_workspace_error(error)
+    return {"session_id": session_id, "pinned": True}
+
+
+@api.delete("/sessions/{session_id}/pin")
+def unpin_session(session_id: str):
+    registry = _registry()
+    try:
+        registry.unpin_session(session_id)
+    except workspace.WorkspaceError as error:
+        _raise_workspace_error(error)
+    return {"session_id": session_id, "pinned": False}
 
 
 @api.get("/workspace/{session_id}")
@@ -702,6 +1014,152 @@ def workspace_trust(session_id: str, req: TrustRequest):
     except RuleFileError as error:
         _raise_rule_file_error(error)
     return _workspace_payload(session_id)
+
+
+@api.post("/workspace/{session_id}/sandbox")
+def workspace_sandbox(session_id: str, req: SandboxModeRequest):
+    _ensure_restored(session_id)
+    manager = _workspace_manager()
+    try:
+        manager.update_sandbox(session_id, req.mode)
+    except workspace.WorkspaceError as error:
+        _raise_workspace_error(error)
+    return _workspace_payload(session_id)
+
+
+@api.post("/workspace/{session_id}/writable-roots")
+def workspace_add_writable_root(session_id: str, req: WritableRootRequest):
+    _ensure_restored(session_id)
+    manager = _workspace_manager()
+    try:
+        manager.add_writable_root(session_id, req.path)
+    except workspace.WorkspaceError as error:
+        _raise_workspace_error(error)
+    return _workspace_payload(session_id)
+
+
+@api.delete("/workspace/{session_id}/writable-roots")
+def workspace_remove_writable_root(session_id: str, path: str = Query(min_length=1)):
+    _ensure_restored(session_id)
+    manager = _workspace_manager()
+    try:
+        manager.remove_writable_root(session_id, path)
+    except workspace.WorkspaceError as error:
+        _raise_workspace_error(error)
+    return _workspace_payload(session_id)
+
+
+# ========== 工作区文件视图（只读） ==========
+@api.get("/workspace/{session_id}/files")
+def workspace_files(
+    session_id: str,
+    path: str | None = Query(default=None, max_length=4096),
+    limit: int = Query(default=workspace.MAX_LIST_ENTRIES, ge=1, le=10000),
+):
+    _ensure_restored(session_id)
+    manager = _workspace_manager()
+    try:
+        return workspace.listDirectory(manager, session_id, path, limit=limit)
+    except workspace.WorkspaceError as error:
+        _raise_workspace_error(error)
+
+
+@api.get("/workspace/{session_id}/files/tree")
+def workspace_files_tree(
+    session_id: str,
+    depth: int = Query(default=2, ge=0, le=8),
+    limit: int = Query(default=2000, ge=1, le=10000),
+):
+    _ensure_restored(session_id)
+    manager = _workspace_manager()
+    try:
+        return workspace.workspaceTree(manager, session_id, depth=depth, limit=limit)
+    except workspace.WorkspaceError as error:
+        _raise_workspace_error(error)
+
+
+@api.get("/workspace/{session_id}/files/read")
+def workspace_files_read(
+    session_id: str,
+    path: str = Query(min_length=1, max_length=4096),
+    offset: int = Query(default=1, ge=1),
+    limit: int = Query(default=2000, ge=1, le=10000),
+):
+    _ensure_restored(session_id)
+    manager = _workspace_manager()
+    try:
+        return workspace.readText(manager, session_id, path, offset=offset, limit=limit)
+    except workspace.WorkspaceError as error:
+        _raise_workspace_error(error)
+
+
+@api.get("/workspace/{session_id}/files/stat")
+def workspace_files_stat(session_id: str, path: str = Query(min_length=1, max_length=4096)):
+    _ensure_restored(session_id)
+    manager = _workspace_manager()
+    try:
+        return workspace.statFile(manager, session_id, path)
+    except workspace.WorkspaceError as error:
+        _raise_workspace_error(error)
+
+
+@api.get("/workspace/{session_id}/files/search")
+def workspace_files_search(
+    session_id: str,
+    query: str = Query(min_length=1, max_length=500),
+    include: str | None = Query(default=None, max_length=200),
+    limit: int = Query(default=workspace.MAX_SEARCH_RESULTS, ge=1, le=1000),
+    case_sensitive: bool = Query(default=False),
+):
+    _ensure_restored(session_id)
+    manager = _workspace_manager()
+    try:
+        return workspace.search(
+            manager,
+            session_id,
+            query,
+            include=include,
+            limit=limit,
+            case_sensitive=case_sensitive,
+        )
+    except workspace.WorkspaceError as error:
+        _raise_workspace_error(error)
+
+
+@api.get("/workspace/{session_id}/files/download")
+def workspace_files_download(session_id: str, path: str = Query(min_length=1, max_length=4096)):
+    _ensure_restored(session_id)
+    manager = _workspace_manager()
+    try:
+        target = workspace.downloadTarget(manager, session_id, path)
+    except workspace.WorkspaceError as error:
+        _raise_workspace_error(error)
+    return FileResponse(target, filename=target.name, media_type="application/octet-stream")
+
+
+def _requireLocalRequest(request: Request) -> None:
+    host = (request.client.host if request.client else "") or ""
+    if host in ("127.0.0.1", "::1", "localhost", "testclient"):
+        return
+    raise HTTPException(
+        status_code=403,
+        detail={"error_code": "local_only", "message": "Directory browsing is local-only."},
+    )
+
+
+@api.get("/fs/list")
+def fs_list(
+    request: Request,
+    path: str | None = Query(default=None, max_length=4096),
+):
+    """Host 目录选择器：只列目录，只允许本地前端调用。"""
+    _requireLocalRequest(request)
+    registry = WORKSPACES
+    extra = [item["path"] for item in registry.describe()] if registry is not None else []
+    try:
+        return workspace.directoryListing(path, extra_roots=extra)
+    except workspace.WorkspaceError as error:
+        _raise_workspace_error(error)
 
 
 @api.get("/workspace/{session_id}/audit")
