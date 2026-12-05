@@ -2,17 +2,14 @@
 
 设计要点：
   - Bash 走 `permissions.check_command`（规则匹配命令串，路径参数仍过敏感/边界）
-  - 前台命令结束后按哨兵回写 cwd，且只接受落在工作根内的新目录
+  - Bash 的 cd 只在本次命令进程内生效，不改变会话工作目录（写边界不能被模型移动）
   - 后台任务不消耗 LangGraph 步数，结果通过 TaskOutput 翻页读取
 """
 from __future__ import annotations
 
-from pathlib import Path
-
 from shell_runtime import classify
 from shell_runtime.manager import ShellRuntime
 from ..errors import ToolError
-from ..paths import is_within
 from ..permissions import PermissionManager
 from ..sandbox_policy import policyFromContext, validateDomains
 from ..types import (
@@ -237,30 +234,21 @@ class BashInstance(BaseToolInstance):
         return ToolResult.ok(data)
 
     def _apply_cwd(self, context: ToolContext, outcome) -> str:
-        workspace = getattr(context, "workspace", None)
-        if workspace is None:
-            return "skipped_no_workspace"
+        """Bash 的 cd 只在命令进程内有效，不改变会话工作目录。
+
+        工作目录是 workspace-write 的写边界；如果模型能通过 cd 移动它，
+        写边界也会跟着移动。只有 Host 的显式切换接口能改变有效目录。
+        """
         if outcome.backgrounded or not outcome.new_cwd:
             return "skipped"
-        try:
-            target = Path(outcome.new_cwd)
-            if not is_within(target, workspace.roots()):
-                return "rejected_outside_roots"
-            if str(target) == str(workspace.cwd):
-                return "unchanged"
-            workspace.set_cwd(str(context.session_id), target)
-            return "applied"
-        except Exception:
-            return "failed"
+        return "not_persisted"
 
     def success_text(self, result: ToolResult, payload: dict) -> str:
         data = result.data or {}
         text = str(data.get("text") or "")
         change = data.get("cwd_change")
-        if change == "applied":
-            text += f"\n[cwd changed to {data.get('new_cwd')}]"
-        elif change == "rejected_outside_roots":
-            text += "\n[cwd change ignored: target is outside the working directories]"
+        if change == "not_persisted":
+            text += "\n[cwd change applies to this command only; the session working directory is unchanged]"
         return text
 
 

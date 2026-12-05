@@ -51,21 +51,16 @@
             <button class="mini-btn" title="按更新时间排序">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M7 4v16M7 20l-3-3M7 20l3-3M17 20V4M17 4l-3 3M17 4l3 3"></path></svg>
             </button>
-            <button class="mini-btn" title="新建工作区">
+            <button class="mini-btn" id="newWorkspace" title="新建工作区">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5v9a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-6a2 2 0 0 0-2-2h-6l-2-3h-5a2 2 0 0 0-2 2Z"></path><path d="M12 12.5v4M10 14.5h4"></path></svg>
             </button>
           </span>
         </header>
-        <div class="tree">
-          <div class="tree-item is-active">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5v9a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-6a2 2 0 0 0-2-2h-6l-2-3h-5a2 2 0 0 0-2 2Z"></path></svg>
-            <span>bug_repair_agent</span>
-          </div>
-        </div>
+        <div class="tree" id="workspaceTree"></div>
       </section>
 
       <section class="section section-grow">
-        <header class="section-head"><span>未分组</span></header>
+        <header class="section-head"><span id="convSectionTitle">全部会话</span></header>
         <ul class="conv-list" id="convList"></ul>
         <button class="expand-btn" id="expandBtn" hidden></button>
       </section>
@@ -167,6 +162,52 @@
   </aside>
 
   <div class="toast" id="toast" hidden></div>
+
+  <!-- ============ 目录选择器 ============ -->
+  <div class="modal-backdrop" id="browseModal" hidden>
+    <div class="modal">
+      <header class="modal-head">
+        <div>
+          <h2>选择工作目录</h2>
+          <p class="modal-sub">只列目录；敏感目录会被隐藏。</p>
+        </div>
+        <button class="icon-btn" id="closeBrowse" title="关闭">×</button>
+      </header>
+      <div class="browse-roots" id="browseRoots"></div>
+      <div class="browse-current" id="browsePath">—</div>
+      <ul class="browse-list" id="browseList"></ul>
+      <footer class="modal-foot">
+        <input id="browseManual" type="text" spellcheck="false" placeholder="或输入绝对路径">
+        <button class="pbtn" id="browseUp">上一级</button>
+        <button class="pbtn primary" id="browseUse">使用此目录</button>
+      </footer>
+    </div>
+  </div>
+
+  <!-- ============ 文件浏览 / 预览 ============ -->
+  <div class="modal-backdrop" id="fileModal" hidden>
+    <div class="modal modal-wide">
+      <header class="modal-head">
+        <div>
+          <h2>工作区文件</h2>
+          <p class="modal-sub" id="fileRootLabel">只读预览与下载</p>
+        </div>
+        <button class="icon-btn" id="closeFiles" title="关闭">×</button>
+      </header>
+      <div class="file-toolbar">
+        <button class="pbtn" id="fileUp">上一级</button>
+        <input id="fileSearch" type="text" spellcheck="false" placeholder="搜索工作区文本…">
+        <button class="pbtn" id="fileSearchBtn">搜索</button>
+      </div>
+      <div class="file-browser">
+        <ul class="file-list" id="fileList"></ul>
+        <div class="file-preview">
+          <div class="file-preview-head" id="filePreviewHead">选择一个文件查看内容</div>
+          <pre class="file-preview-body" id="filePreviewBody"></pre>
+        </div>
+      </div>
+    </div>
+  </div>
 </div>
 <script src="/static/app.js"></script>
 </body>

@@ -1,18 +1,44 @@
 # Workspace：工作空间与文件访问安全体系
 
-> 一句话：**Workspace 定义"能在哪些目录工作"，Path Resolver 确定"路径真正指向哪"，
+> 一句话：**WorkspaceRegistry 定义"项目分组与会话归属"，有效工作目录定义
+> "相对路径、文件视图与写边界"，Path Resolver 确定"路径真正指向哪"，
 > Permission Manager 决定"这次操作是否被授权"，工具校验"具体文件操作是否合法"，
-> OS Sandbox 在系统层兜底。五层协同，互不替代。**
+> OS Sandbox 在系统层兜底。六层协同，互不替代。**
 
 `workspace/` 与 `tool_runtime/`、`agent_logging/`、`token_management/`、`compaction/` 平级。
 路径安全的实现只有一份：`workspace/paths.py`，`tool_runtime/paths.py` 只做兼容再导出。
 
 ---
 
-## 1. 五层职责
+## 0. 2026-12 重构：三层身份分离
 
 ```text
-Workspace Manager      会话级工作根集合（cwd + 追加目录）+ 权限开关 + 信任状态
+WorkspaceRecord（持久注册表，id / canonical path / title / order / sessionIds）
+        │  项目分组与会话归属
+        ▼
+SessionHeader（不可变）  header.cwd = 会话创建时的原始项目
+        │
+        ▼
+WorkspaceContext        cwd = 当前有效工作目录（Host-only 可移动）
+        │  相对路径 / 文件视图 / sandbox workspace-write 边界
+        ▼
+Tools / Sandbox         所有写操作按有效目录重新解析 containment
+```
+
+关键规则：
+
+- Workspace 归属只认 `header.cwd` 的 canonical 路径，**不随有效目录移动**；
+- 有效工作目录只能由 Host 的 `POST /workspace/{sid}/cwd` 切换；
+- Bash 的 `cd` 不持久化，模型不能移动写边界；
+- 删除 Workspace 只删注册记录，不删目录、文件或会话历史；
+- 重新添加同一目录会创建**全新** Workspace，旧会话不会自动回来。
+
+## 1. 六层职责
+
+```text
+Workspace Registry     WorkspaceRecord / 顺序 / 会话归属 / 归档 / 置顶
+      ↓
+Workspace Manager      会话级有效工作目录 + 追加目录 + 权限开关 + 信任状态
       ↓
 Path Resolver          相对→绝对、canonical/realpath、拼写全集、不存在的目标
       ↓
@@ -22,7 +48,7 @@ Permission Manager     allow / ask / deny、模式、符号链接、内容策略
       ↓
 Tool Validation        Read/Write/Edit 各自的文件类型、读后写、stale、唯一匹配
       ↓
-OS Sandbox             系统调用层限制（当前平台未接入，见第 11 节）
+OS Sandbox             系统调用层限制（Bash 子进程；文件工具见第 11 节）
 ```
 
 `readFileState`（读后写 / staleness）仍在文件工具状态层，不属于 Workspace；
@@ -33,14 +59,24 @@ OS Sandbox             系统调用层限制（当前平台未接入，见第 11
 ## 2. 数据结构
 
 ```python
+WorkspaceRecord(frozen)          # 持久注册表里的一条项目
+  id               # UUID，不是路径
+  path             # canonical realpath，唯一性依据
+  title            # 展示名，默认路径最后一段
+  session_ids      # 有序会话账户
+  created_at / updated_at
+
 WorkspaceContext(frozen)
   session_id, task_id
-  cwd              # 当前工作目录，可切换
-  original_cwd     # 本次运行启动目录，生命周期内不变
+  cwd              # 当前有效工作目录，只有 Host 能切换
+  original_cwd     # SessionHeader.cwd，不可变
+  workspace_id     # 所属 WorkspaceRecord；空串 = 未分组
   additional       # tuple[WorkspaceDirectoryEntry]，用户显式授权的追加目录
   restricted       # 只允许工作根内读写
   trust_status     # trusted / untrusted / unknown（默认 unknown，fail-closed）
   permissions      # WorkspacePermissions(mode, block_*)
+  sandbox_mode     # read-only / workspace-write / danger-full-access
+  extra_writable_roots  # runtime-only 额外写根，不落盘
 
 WorkspaceDirectoryEntry(frozen)
   path             # 用户输入规范化后的绝对路径
@@ -67,13 +103,17 @@ restricted、permission_mode、`block_reads_outside` / `block_writes_outside`、
 
 | 时机 | 行为 |
 |---|---|
-| 进程启动 | `server.lifespan` 用 `workspace.defaultsFromEnv(project_root)` 造 Manager |
-| 新会话首次触达 | 创建上下文：校验 cwd、套用（可信的）项目配置、落盘、写 `workspace_initialized` 审计 |
-| 后续每次调用 | `ToolRuntime.context_for_call()` 从 Manager 取快照 |
-| 切换 cwd | 只改 `cwd`，`original_cwd` 不动，写 `cwd_changed` |
+| 进程启动 | `server.lifespan` 创建 Manager 与 Registry；Registry 加载/恢复两写标记，首次启动从 SessionHeader 做一次 bootstrap |
+| 默认 Workspace | 仅当 registry 与 Session 历史都为空时创建，路径来自 `BUG_REPAIR_AGENT_CWD`；删除后不再自动重建 |
+| 新会话创建 | `POST /sessions` 写不可变 SessionHeader；`workspace_id` 与 `cwd` 互斥；只有显式 `workspace_id` 才 attach |
+| 新会话首次触达 | 创建上下文：读 header、套用（可信的）项目配置、落盘、写 `workspace_initialized` 审计 |
+| 后续每次调用 | `ToolRuntime.context_for_call()` 从 Manager 取快照；`/chat` 每轮先 `ensure_working_directory` |
+| 切换 cwd | 先 dry-run 目标项目规则（坏 JSON → 拒绝），再只改 `cwd`；`original_cwd` 与 `workspace_id` 不动，写 `cwd_changed` |
 | 追加/删除目录 | 校验 → 授权 → 更新 → 落盘 + 审计 |
-| Session 恢复 | 进程重启后从 `<sessions>/<sid>.workspace.json` 读取；cwd/追加目录失效则降级并审计 |
-| `DELETE /session` | 回到启动默认值，写 `workspace_reset` |
+| 额外写根 | runtime-only，只对当前 live session 生效；resume/fork 后需重新注册 |
+| Session 恢复 | 从 `<sessions>/<sid>.workspace.json` 读取；失效 cwd 先回原始项目，再回落默认目录；追加目录失效则剔除 |
+| 原始项目也缺失 | `WORKING_DIRECTORY_UNAVAILABLE`，每个模型 turn 都拒绝（包括纯聊天） |
+| `DELETE /session` | 清消息；有效目录回到原始项目，写 `workspace_reset` |
 | 上下文压缩 | **不影响** Workspace：Context 由 Manager 持有，不来自消息历史 |
 
 持久化文件与会话消息同目录（`sessions/<sid>.workspace.json`），`GET /sessions` 只认
@@ -89,6 +129,11 @@ restricted、permission_mode、`block_reads_outside` / `block_writes_outside`、
 - `path_spellings`：原样 / 正斜杠 / 小写（Windows）/ 真实路径
 - `spellings_contained`：**每一种拼写都必须落在某个工作根内**
 - `containing_root`：返回命中的工作根
+- `is_path_under`：写围栏 containment。以 realpath 为准；**lexical 在根内但
+  realpath 在根外 ⇒ 拒绝**；根自身是符号链接时先解析根；最后才用 `dev + ino`
+  确认"目标与根是同一文件系统对象"
+- `fully_qualified_path` / `realpath_normalize`：Workspace 身份的唯一 canon；
+  相对路径与 Windows drive-relative（`C:work`）直接拒绝
 - 平台差异：跨盘符不存在相对路径（`same_drive` / `drive_of`）、UNC（`is_unc_path`）、
   大小写不敏感（`normcase`）、Junction/Reparse Point（由 realpath 解析）
 
@@ -209,6 +254,29 @@ HTTP（全部在服务端判定，前端只发起）：
 | GET | `/approvals/{sid}/pending` | 挂起的审批请求 |
 | POST | `/approvals/{sid}/{aid}/decide` | `allow_once / allow_always / deny_once / deny_always` |
 
+Workspace 注册表与文件视图：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/workspaces` | 记录、顺序、归档/置顶集合、默认工作区 |
+| POST | `/workspaces` | 注册已存在目录；重复 canonical 路径返回原记录 |
+| PATCH | `/workspaces/{id}` | 重命名 |
+| DELETE | `/workspaces/{id}` | 只删注册记录，不删目录/会话 |
+| POST | `/workspaces/{id}/insert-before` | 调整顺序 |
+| POST | `/workspaces/{id}/sessions` | 显式把已有会话 attach 到工作区 |
+| POST | `/sessions` | 创建会话身份：`workspace_id` 与 `cwd` 互斥 |
+| POST | `/sessions/{sid}/archive` / `unarchive` | 归档/取消归档 |
+| POST | `/sessions/{sid}/pin`、DELETE 同路径 | 置顶/取消置顶 |
+| POST | `/workspace/{sid}/sandbox` | `read-only / workspace-write / danger-full-access` |
+| POST | `/workspace/{sid}/writable-roots` | 注册 runtime-only 额外写根 |
+| GET | `/workspace/{sid}/files` | 目录列表（锚定有效工作目录） |
+| GET | `/workspace/{sid}/files/tree` | 目录树 |
+| GET | `/workspace/{sid}/files/read` | 只读文本预览（分页 + 字节上限） |
+| GET | `/workspace/{sid}/files/search` | 工作区内文本搜索 |
+| GET | `/workspace/{sid}/files/stat` | 文件元数据 |
+| GET | `/workspace/{sid}/files/download` | 下载（仍做 containment 校验） |
+| GET | `/fs/list` | Host 目录选择器；仅本地请求，只列目录 |
+
 错误码映射：`duplicate_directory` / `directory_already_covered` / `cannot_remove_cwd` → 409，
 `not_authorized` / `sensitive_path` / `bypass_not_allowed` → 403，`not_found` → 404，其余 400。
 审批端点：`approval_not_found` → 404，`approval_already_decided` / `approval_expired` → 409。
@@ -306,3 +374,50 @@ reason / matched_rule / restricted / workspace_root / source / detail`。
 沙箱拒绝、HTTP 全流程、CLI 参数、系统提示注入。
 
 安全用例断言的是**文件系统实际结果**（文件是否存在、内容是否变化），不只是权限返回值。
+
+---
+
+## 15. 2026-12 WorkspaceRegistry 落地清单
+
+### 15.1 持久化与恢复
+
+- 文件：`<sessions>/workspaces/registry.json`（records）+ `state.json`（全局顺序/归档/置顶/默认工作区）。
+- create/delete 都是两写：先写 `pendingMutation`，再写记录/顺序；启动时只完成或回滚被标记的那次操作。
+- 没有 marker 却出现顺序引用缺失记录、重复 canonical path、同一会话被两个 workspace 记账 → `registry_corrupt`，fail loud。
+- create 要求 fully qualified、已存在目录；canonical 重复返回原记录；标题默认取路径最后一段。
+- 删除只删注册记录与顺序，不删目录、文件、SessionHeader 或会话历史。
+- 重新添加同一目录生成新 Workspace；旧会话不会自动回来。
+
+### 15.2 会话归属与有效目录
+
+- `SessionHeader.cwd` 存 `<sessions>/<sid>.header.json`，一旦写入不覆盖。
+- Workspace 归属只在三种时机写入：首次 bootstrap、`POST /sessions` 带 `workspace_id`、`POST /workspaces/{id}/sessions`。
+- `WorkspaceContext.cwd` 是有效目录；切换它不改 header、不改 workspace_id、不迁移 transcript。
+- `/chat` 每轮先校验有效目录：失效 → 回原始项目；原始项目也失效 → 拒绝所有 turn。
+- Bash 的 `cd` 只影响本次命令进程；`cwd_change=not_persisted`。
+
+### 15.3 文件视图与目录选择
+
+- `/workspace/{sid}/files*` 全部以有效目录为根，`..`、绝对路径越界、符号链接逃逸、敏感路径都会被拒绝。
+- 列表/树最多 2000 项；预览单页 2 MiB、单文件 16 MiB；搜索单文件 2 MiB、最多 200 条。
+- 预览拒绝 NUL / 非 UTF-8；下载仍走同一套 containment 校验。
+- `/fs/list` 是 Host 目录选择器，不是 Agent 工具：仅 loopback 请求、只列目录、隐藏敏感目录、默认根为主目录/项目根/盘符根，可用 `BUG_REPAIR_AGENT_BROWSE_ROOTS` 收紧。
+
+### 15.4 沙箱与资源限制
+
+- `sandbox_mode`：
+  - `read-only`：拒绝一切写入与非只读命令；
+  - `workspace-write`（默认）：写边界 = 有效目录 + 追加目录 + runtime 额外写根；根外按权限模式 ask/deny；
+  - `danger-full-access`：不限制根边界，但敏感路径仍拒绝。
+- `tool_runtime/danger.py` 对 `rm -rf /`、`rm -rf ~`、`mkfs`、`dd of=/dev/*`、`shutdown`、`curl|bash` 等做**不依赖审批**的硬拒绝。
+- 写入配额：`BUG_REPAIR_AGENT_MAX_WRITE_BYTES`（默认 128 MiB）、`BUG_REPAIR_AGENT_MIN_FREE_BYTES`（默认 64 MiB）。
+- 原子写仍是"临时文件 → fsync → os.replace"；保留原文件权限位与行尾。
+- Windows Bash 继续走 srt-win（WFP 出口围栏 + 受限令牌 + NTFS ACL），网络默认只通 allowlist。
+
+### 15.5 并发与生命周期
+
+- Registry 全部写操作在单进程 RLock 内串行；记录/状态文件原子替换。
+- 服务端同一 session 的 `/chat` 与工作区变更共用 per-session 锁。
+- Workspace 采用非破坏式生命周期：删除注册 ≠ 删除数据；默认 Workspace 删除后不会自动重建。
+- 额外写根 runtime-only，不随 resume/fork 恢复。
+- 当前未实现：跨进程文件锁、自动清理临时文件、容器/gVisor 级 OS 隔离、文件版本快照/回滚 diff。文件工具仍在进程内读写，应用层 Workspace + 权限是唯一防线；Bash 子进程才有 srt-win 沙箱。

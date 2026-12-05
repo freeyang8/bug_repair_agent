@@ -15,6 +15,19 @@
   const ctxPill = $('ctxPill');
   const ctxText = $('ctxText');
   const toastEl = $('toast');
+  const workspaceTree = $('workspaceTree');
+  const convSectionTitle = $('convSectionTitle');
+  const browseModal = $('browseModal');
+  const browseRootsEl = $('browseRoots');
+  const browsePathEl = $('browsePath');
+  const browseList = $('browseList');
+  const browseManual = $('browseManual');
+  const fileModal = $('fileModal');
+  const fileRootLabel = $('fileRootLabel');
+  const fileList = $('fileList');
+  const filePreviewHead = $('filePreviewHead');
+  const filePreviewBody = $('filePreviewBody');
+  const fileSearch = $('fileSearch');
 
   const BUG_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="13.2" rx="5.4" ry="6.4"></ellipse><path d="M12 7v12.4"></path><path d="M6.7 9.6 3.6 8.1M6.5 13.1H3.2M6.8 16.6 3.9 18.1M17.3 9.6l3.1-1.5M17.5 13.1h3.3M17.2 16.6l2.9 1.5"></path><path d="M9.6 5.6 8.1 3.3M14.4 5.6l1.5-2.3"></path></svg>`;
 
@@ -63,6 +76,8 @@
     usage: null,
     cost: null,
     workspace: null,
+    workspaces: [],
+    activeWorkspaceId: null,
     capabilities: null,
     approvals: [],
     pollTimer: null,
@@ -70,6 +85,11 @@
     counting: false,
     expanded: false,
     panelOpen: false,
+    browsePath: null,
+    browseParent: null,
+    filePath: '',
+    fileParent: '',
+    fileEntries: [],
   };
 
   /* ---------------------------------------------------------------- 工具 */
@@ -228,6 +248,66 @@
     return html;
   }
 
+  /* ---------------------------------------------------------------- 渲染：工作区 */
+
+  function activeWorkspace() {
+    return state.workspaces.find((item) => item.id === state.activeWorkspaceId) || null;
+  }
+
+  function renderWorkspaceTree() {
+    workspaceTree.innerHTML = '';
+    if (!state.workspaces.length) {
+      const empty = document.createElement('div');
+      empty.className = 'tree-empty';
+      empty.textContent = '还没有工作区';
+      workspaceTree.appendChild(empty);
+      return;
+    }
+    state.workspaces.forEach((workspace) => {
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'tree-item' + (workspace.id === state.activeWorkspaceId ? ' is-active' : '');
+      item.dataset.workspaceId = workspace.id;
+      item.title = `${workspace.path}\n${workspace.status === 'ok' ? '目录可用' : '目录缺失'}`;
+
+      const icon = document.createElement('span');
+      icon.className = 'tree-icon';
+      icon.textContent = workspace.status === 'ok' ? '▸' : '!';
+      const label = document.createElement('span');
+      label.className = 'tree-label';
+      label.textContent = workspace.title || workspace.path;
+      const count = document.createElement('span');
+      count.className = 'tree-count';
+      count.textContent = String((workspace.session_ids || []).length);
+      item.append(icon, label, count);
+      workspaceTree.appendChild(item);
+    });
+  }
+
+  async function loadWorkspaces() {
+    try {
+      const data = await api('/workspaces');
+      state.workspaces = data.workspaces || [];
+      const exists = state.workspaces.some((item) => item.id === state.activeWorkspaceId);
+      if (!exists) {
+        state.activeWorkspaceId = data.default_workspace_id
+          || (state.workspaces[0] && state.workspaces[0].id)
+          || null;
+      }
+      renderWorkspaceTree();
+    } catch (err) {
+      console.warn('load workspaces failed', err);
+    }
+  }
+
+  async function selectWorkspace(workspaceId) {
+    state.activeWorkspaceId = workspaceId || null;
+    renderWorkspaceTree();
+    const workspace = activeWorkspace();
+    convSectionTitle.textContent = workspace ? workspace.title : '全部会话';
+    await loadSessions();
+  }
+
   /* ---------------------------------------------------------------- 渲染：会话 */
 
   function renderSessions() {
@@ -277,8 +357,13 @@
 
   async function loadSessions() {
     try {
-      const data = await api('/sessions');
+      const query = state.activeWorkspaceId
+        ? `?workspace_id=${encodeURIComponent(state.activeWorkspaceId)}`
+        : '';
+      const data = await api(`/sessions${query}`);
       state.sessions = data.sessions || [];
+      const workspace = activeWorkspace();
+      convSectionTitle.textContent = workspace ? workspace.title : '全部会话';
       renderSessions();
     } catch (err) {
       console.warn('load sessions failed', err);
@@ -612,20 +697,32 @@
     const rulesPath = (state.capabilities && state.capabilities.user_rules_path)
       || '~/.bug_repair_agent/permissions.json';
 
+    const writable = (ws.writable_roots || [])
+      .map((root) => `<div class="ws-root"><span class="ws-tag">写根</span><code title="${escapeHtml(root)}">${escapeHtml(root)}</code></div>`)
+      .join('');
     return `<div class="panel-section">
       <h3>工作空间 <em>${ws.restricted ? 'restricted' : escapeHtml(ws.permissions.mode)}</em></h3>
+      <div class="kv"><span>所属工作区</span><b>${escapeHtml(ws.workspace_title || '未分组')}</b></div>
+      <div class="kv"><span>工作区状态</span><b>${escapeHtml(ws.workspace_status || 'ungrouped')}</b></div>
       ${roots}
+      ${writable}
       <div class="ws-add">
         <input id="wsPath" type="text" spellcheck="false" placeholder="添加工作目录，如 D:/Projects/Shared">
         <button class="pbtn" data-action="add-dir">添加</button>
       </div>
       ${hint}
+      <div class="panel-actions" style="margin:8px 0">
+        <button class="pbtn" data-action="open-files">浏览文件</button>
+        <button class="pbtn" data-action="open-browse">添加工作区</button>
+      </div>
       <label class="ws-toggle">
         <input type="checkbox" id="wsRestricted" ${ws.restricted ? 'checked' : ''}>
         <span>只允许在工作目录内读写</span>
       </label>
-      <div class="kv"><span>启动目录</span><b title="${escapeHtml(ws.original_cwd)}">${escapeHtml(shortPath(ws.original_cwd))}</b></div>
+      <div class="kv"><span>有效工作目录</span><b title="${escapeHtml(ws.cwd)}">${escapeHtml(shortPath(ws.cwd))}</b></div>
+      <div class="kv"><span>原始项目</span><b title="${escapeHtml(ws.original_cwd)}">${escapeHtml(shortPath(ws.original_cwd))}</b></div>
       <div class="kv"><span>项目信任</span><b>${TRUST_LABELS[ws.trust_status] || ws.trust_status}</b></div>
+      <div class="kv"><span>沙箱模式</span><b>${escapeHtml(ws.sandbox_mode || 'workspace-write')}</b></div>
       <div class="kv"><span>系统沙箱</span><b>${sandbox.available ? '已启用' : '未启用（应用层防护）'}</b></div>
       <div class="kv"><span>权限模式</span><b>${escapeHtml(MODE_LABELS[ws.permissions.mode] || ws.permissions.mode)}</b></div>
       <div class="kv"><span>规则条数</span><b>${escapeHtml(ruleCounts)}</b></div>
@@ -773,6 +870,180 @@
     if (open) renderPanel();
   }
 
+  /* ---------------------------------------------------------------- 工作区目录选择 */
+
+  async function openBrowse() {
+    browseModal.hidden = false;
+    await loadBrowse(null);
+  }
+
+  function closeBrowse() {
+    browseModal.hidden = true;
+  }
+
+  function renderBrowseRoots(data) {
+    browseRootsEl.innerHTML = '';
+    const items = [...(data.roots || []), ...(data.shortcuts || [])];
+    const seen = new Set();
+    items.forEach((item) => {
+      if (!item || !item.path || seen.has(item.path)) return;
+      seen.add(item.path);
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'browse-chip';
+      chip.textContent = item.name;
+      chip.title = item.path;
+      chip.dataset.path = item.path;
+      browseRootsEl.appendChild(chip);
+    });
+  }
+
+  async function loadBrowse(path) {
+    try {
+      const query = path ? `?path=${encodeURIComponent(path)}` : '';
+      const data = await api(`/fs/list${query}`);
+      state.browsePath = data.path || null;
+      state.browseParent = data.parent || null;
+      browsePathEl.textContent = data.path || '选择一个根目录或快捷入口';
+      browsePathEl.title = data.path || '';
+      renderBrowseRoots(data);
+      browseList.innerHTML = '';
+      (data.directories || []).forEach((item) => {
+        const li = document.createElement('li');
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'browse-item';
+        btn.dataset.path = item.path;
+        btn.textContent = item.name;
+        if (item.hidden) btn.classList.add('is-hidden-dir');
+        li.appendChild(btn);
+        browseList.appendChild(li);
+      });
+      if (!(data.directories || []).length) {
+        const li = document.createElement('li');
+        li.className = 'browse-empty';
+        li.textContent = data.path ? '没有子目录' : '从上方选择根目录';
+        browseList.appendChild(li);
+      }
+    } catch (err) {
+      toast(`读取目录失败：${err.message}`);
+    }
+  }
+
+  async function useBrowsePath() {
+    if (!state.browsePath) {
+      toast('请先选择一个目录');
+      return;
+    }
+    try {
+      const created = await api('/workspaces', {
+        method: 'POST',
+        body: JSON.stringify({ path: state.browsePath }),
+      });
+      closeBrowse();
+      await loadWorkspaces();
+      await selectWorkspace(created.id);
+      toast(`工作区：${created.title}`);
+    } catch (err) {
+      toast(`创建工作区失败：${err.message}`);
+    }
+  }
+
+  /* ---------------------------------------------------------------- 文件浏览 / 预览 */
+
+  function fileParentPath(path) {
+    const parts = String(path || '').split('/').filter(Boolean);
+    parts.pop();
+    return parts.join('/');
+  }
+
+  async function openFiles(path = '') {
+    if (!state.sessionId) {
+      toast('先创建一个会话');
+      return;
+    }
+    fileModal.hidden = false;
+    await loadFiles(path);
+  }
+
+  function closeFiles() {
+    fileModal.hidden = true;
+  }
+
+  async function loadFiles(path) {
+    const sessionId = encodeURIComponent(state.sessionId);
+    try {
+      const data = await api(
+        `/workspace/${sessionId}/files?path=${encodeURIComponent(path || '')}`,
+      );
+      state.filePath = data.path || '';
+      state.fileParent = fileParentPath(data.path || '');
+      state.fileEntries = data.entries || [];
+      fileRootLabel.textContent = data.workspace_root || '';
+      fileList.innerHTML = '';
+      state.fileEntries.forEach((entry) => {
+        const li = document.createElement('li');
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'file-item' + (entry.type === 'directory' ? ' is-dir' : '');
+        btn.dataset.filePath = entry.path;
+        btn.dataset.fileType = entry.type;
+        const name = document.createElement('span');
+        name.textContent = entry.type === 'directory' ? `▸ ${entry.name}` : entry.name;
+        const meta = document.createElement('span');
+        meta.className = 'file-meta';
+        meta.textContent = entry.type === 'directory' ? '' : `${fmt(entry.size)} B`;
+        btn.append(name, meta);
+        li.appendChild(btn);
+        fileList.appendChild(li);
+      });
+      if (!state.fileEntries.length) {
+        const li = document.createElement('li');
+        li.className = 'browse-empty';
+        li.textContent = '空目录';
+        fileList.appendChild(li);
+      }
+      if (path) {
+        filePreviewHead.textContent = data.path;
+        filePreviewBody.textContent = '';
+      }
+    } catch (err) {
+      toast(`读取文件列表失败：${err.message}`);
+    }
+  }
+
+  async function previewFile(path) {
+    const sessionId = encodeURIComponent(state.sessionId);
+    try {
+      const data = await api(
+        `/workspace/${sessionId}/files/read?path=${encodeURIComponent(path)}`,
+      );
+      filePreviewHead.innerHTML = `<span>${escapeHtml(data.path)}</span>
+        <a class="pbtn" href="/workspace/${sessionId}/files/download?path=${encodeURIComponent(path)}">下载</a>`;
+      filePreviewBody.textContent = (data.lines || []).join('\n') || '（空文件）';
+      if (data.truncated) filePreviewBody.textContent += '\n\n[预览已截断]';
+    } catch (err) {
+      toast(`读取文件失败：${err.message}`);
+    }
+  }
+
+  async function searchFiles() {
+    const query = fileSearch.value.trim();
+    if (!query) return;
+    const sessionId = encodeURIComponent(state.sessionId);
+    try {
+      const data = await api(
+        `/workspace/${sessionId}/files/search?query=${encodeURIComponent(query)}`,
+      );
+      filePreviewHead.textContent = `搜索 “${query}”：${data.count} 条`;
+      filePreviewBody.textContent = (data.results || [])
+        .map((item) => `${item.path}:${item.line}\n  ${item.text}`)
+        .join('\n\n') || '没有匹配';
+    } catch (err) {
+      toast(`搜索失败：${err.message}`);
+    }
+  }
+
   /* ---------------------------------------------------------------- 交互 */
 
   function resizeInput() {
@@ -784,8 +1055,20 @@
     sendBtn.disabled = state.sending || !input.value.trim();
   }
 
-  function newChat() {
-    state.sessionId = newId();
+  async function newChat() {
+    let sessionId = newId();
+    if (state.activeWorkspaceId) {
+      try {
+        const created = await api('/sessions', {
+          method: 'POST',
+          body: JSON.stringify({ workspace_id: state.activeWorkspaceId }),
+        });
+        sessionId = created.session_id;
+      } catch (err) {
+        toast(`创建会话失败：${err.message}`);
+      }
+    }
+    state.sessionId = sessionId;
     state.messages = [];
     state.usage = null;
     state.cost = null;
@@ -802,12 +1085,19 @@
     resizeInput();
     updateSend();
     input.focus();
+    refreshWorkspace().catch(() => {});
+    loadWorkspaces().catch(() => {});
   }
 
   async function selectSession(sessionId) {
     if (!sessionId || sessionId === state.sessionId) {
       renderSessions();
       return;
+    }
+    const summary = state.sessions.find((item) => item.session_id === sessionId);
+    if (summary && summary.workspace_id && summary.workspace_id !== state.activeWorkspaceId) {
+      state.activeWorkspaceId = summary.workspace_id;
+      renderWorkspaceTree();
     }
     state.sessionId = sessionId;
     state.usage = null;
@@ -971,6 +1261,14 @@
       }
       return;
     }
+    if (btn.dataset.action === 'open-files') {
+      openFiles('');
+      return;
+    }
+    if (btn.dataset.action === 'open-browse') {
+      openBrowse();
+      return;
+    }
     if (btn.dataset.action === 'exact') {
       if (state.counting) return;
       state.counting = true;
@@ -1011,8 +1309,55 @@
     if (button) button.click();
   });
 
+  workspaceTree.addEventListener('click', (event) => {
+    const item = event.target.closest('[data-workspace-id]');
+    if (item && item.dataset.workspaceId) selectWorkspace(item.dataset.workspaceId);
+  });
+  $('newWorkspace').addEventListener('click', openBrowse);
+  $('closeBrowse').addEventListener('click', closeBrowse);
+  browseRootsEl.addEventListener('click', (event) => {
+    const chip = event.target.closest('[data-path]');
+    if (chip && chip.dataset.path) loadBrowse(chip.dataset.path);
+  });
+  browseList.addEventListener('click', (event) => {
+    const btn = event.target.closest('[data-path]');
+    if (btn && btn.dataset.path) loadBrowse(btn.dataset.path);
+  });
+  $('browseUp').addEventListener('click', () => {
+    if (state.browseParent) loadBrowse(state.browseParent);
+  });
+  $('browseUse').addEventListener('click', useBrowsePath);
+  browseManual.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.isComposing) {
+      event.preventDefault();
+      const value = browseManual.value.trim();
+      if (value) loadBrowse(value);
+    }
+  });
+
+  $('closeFiles').addEventListener('click', closeFiles);
+  $('fileUp').addEventListener('click', () => {
+    if (state.filePath) loadFiles(state.fileParent);
+  });
+  $('fileSearchBtn').addEventListener('click', searchFiles);
+  fileSearch.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.isComposing) {
+      event.preventDefault();
+      searchFiles();
+    }
+  });
+  fileList.addEventListener('click', (event) => {
+    const btn = event.target.closest('[data-file-path]');
+    if (!btn) return;
+    if (btn.dataset.fileType === 'directory') loadFiles(btn.dataset.filePath);
+    else previewFile(btn.dataset.filePath);
+  });
+
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && state.panelOpen) setPanel(false);
+    if (event.key !== 'Escape') return;
+    if (!browseModal.hidden) closeBrowse();
+    else if (!fileModal.hidden) closeFiles();
+    else if (state.panelOpen) setPanel(false);
   });
 
   /* ---------------------------------------------------------------- 启动 */
@@ -1020,12 +1365,13 @@
   async function boot() {
     const params = new URLSearchParams(window.location.search);
     const initial = params.get('session');
-    await Promise.all([loadSessions(), loadCapabilities()]);
+    await Promise.all([loadWorkspaces(), loadCapabilities()]);
+    await loadSessions();
     if (initial) {
       state.sessionId = null;
       await selectSession(initial);
     } else {
-      newChat();
+      await newChat();
     }
     if (params.get('panel') === '1') setPanel(true);
   }

@@ -42,6 +42,21 @@ def test_ui_has_approval_card_and_mode_selector():
     assert 'id="modeMenu"' not in html  # 菜单是动态创建的
 
 
+def test_ui_has_workspace_registry_and_file_browser():
+    js = (server.WEB_DIR / "app.js").read_text(encoding="utf-8")
+    css = (server.WEB_DIR / "style.css").read_text(encoding="utf-8")
+    html = (server.WEB_DIR / "index.html").read_text(encoding="utf-8")
+
+    assert 'id="workspaceTree"' in html
+    assert 'id="browseModal"' in html
+    assert 'id="fileModal"' in html
+    assert "/workspaces" in js
+    assert "/fs/list" in js
+    assert "/files" in js
+    assert ".browse-item" in css
+    assert ".file-preview-body" in css
+
+
 def test_sessions_lists_saved_session(tmp_path, monkeypatch):
     monkeypatch.setattr(session_store, "SESSIONS_DIR", tmp_path)
     payload = [

@@ -309,6 +309,9 @@ def write_transaction(
         if pre_write_check is not None:
             pre_write_check(target)
         _sandbox_check(target)
+        from .quota import checkWriteBudget
+
+        checkWriteBudget(target, len(data))
         atomic_write(target, data, mode=mode)
 
         # 写后状态：保证紧接着的 Edit 不会被误判为过期

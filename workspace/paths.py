@@ -12,6 +12,47 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 
+def fully_qualified_path(path) -> bool:
+    """是否是不依赖进程 cwd 的绝对路径。
+
+    Windows 上 `C:work` 这种 drive-relative 拼写不是 fully qualified；
+    UNC（`\\\\server\\share`）与普通盘符绝对路径是。
+    """
+    text = "" if path is None else str(path).strip()
+    if not text or "\x00" in text:
+        return False
+    candidate = Path(text)
+    if not candidate.is_absolute():
+        return False
+    if os.name == "nt":
+        drive, _tail = os.path.splitdrive(text)
+        return bool(drive)
+    return True
+
+
+def realpath_normalize(path) -> Path:
+    """Workspace 身份的唯一 canon：绝对路径 → realpath。
+
+    相对路径、drive-relative 拼写直接拒绝；路径不存在时由调用方 stat 后拒绝。
+    """
+    if not fully_qualified_path(path):
+        raise ValueError(f"Workspace path is not fully qualified: {path!r}")
+    return Path(os.path.realpath(str(path)))
+
+
+def default_workspace_title(path, *, canonical: bool = True) -> str:
+    """默认标题取路径最后一段；根路径取根拼写。"""
+    target = Path(os.path.realpath(str(path))) if canonical else Path(str(path))
+    text = str(target).rstrip("\\/")
+    if not text:
+        return str(target)
+    name = os.path.basename(text)
+    if name:
+        return name
+    drive, tail = os.path.splitdrive(str(target))
+    return drive + (tail or os.sep)
+
+
 def expand_path(file_path, cwd=None) -> Path:
     """空路径回落到 cwd；相对路径拼 cwd；结果做 abspath（不解析符号链接）。"""
     base = Path(cwd).expanduser() if cwd is not None else Path.cwd()
@@ -60,6 +101,49 @@ def is_within(path, roots: Sequence) -> bool:
             return True
         if target.startswith(base + os.sep) or target.startswith(base + "/"):
             return True
+    return False
+
+
+def _file_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        info = os.stat(str(path))
+    except OSError:
+        return None
+    return (int(info.st_dev), int(info.st_ino))
+
+
+def is_path_under(path, roots: Sequence) -> bool:
+    """写围栏用的 containment：realpath 为准，文件身份只做同对象确认。
+
+    关键规则：**lexical 在根内但 realpath 在根外 ⇒ 拒绝**。
+    不能沿 lexical 父目录向上找文件身份，否则 `root/link -> outside` 会
+    在走到 `root` 时误判为命中。根本身是符号链接时，先把根也解析成
+    真实路径再比较。
+    """
+    if not roots:
+        return False
+    absolute = Path(os.path.abspath(str(path)))
+    canonical_roots: list[Path] = []
+    for root in roots:
+        try:
+            canonical_roots.append(Path(os.path.realpath(str(root))))
+        except OSError:
+            canonical_roots.append(Path(os.path.abspath(str(root))))
+    try:
+        canonical = canonical_for_write(absolute)
+    except Exception:  # noqa: BLE001
+        canonical = Path(os.path.realpath(str(absolute)))
+    if is_within(canonical, canonical_roots):
+        return True
+    # lexical 在根内但真实路径在根外：符号链接/Junction 逃逸
+    if is_within(absolute, roots):
+        return False
+    # 目标本身与根本身是同一个文件系统对象（路径拼写差异）
+    identity = _file_identity(canonical)
+    if identity is not None:
+        for root in canonical_roots:
+            if _file_identity(root) == identity:
+                return True
     return False
 
 

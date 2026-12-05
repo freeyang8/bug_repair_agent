@@ -23,9 +23,31 @@ from .boundary import (
     matchesSensitive,
     sensitiveReason,
 )
+from .browse import MAX_DIRECTORIES, browseRoots, directoryListing
 from .config import bypassAllowed, defaultsFromEnv, envList, truthy
+from .errors import WorkspaceError
+from .files import (
+    MAX_FILE_BYTES,
+    MAX_LIST_ENTRIES,
+    MAX_PREVIEW_BYTES,
+    MAX_SEARCH_RESULTS,
+    downloadTarget,
+    listDirectory,
+    readText,
+    search,
+    statFile,
+    tree as workspaceTree,
+    workspaceRoot,
+)
+from .registry import (
+    WorkspaceActiveSessionError,
+    WorkspaceRecord,
+    WorkspaceRegistry,
+    WorkspaceUnknownSessionError,
+)
 from .context import (
     DIRECTORY_SOURCES,
+    SANDBOX_MODES,
     TRUST_STATUSES,
     WorkspaceContext,
     WorkspaceDirectoryEntry,
@@ -36,7 +58,6 @@ from .manager import (
     LOCAL_SETTINGS_PATH,
     PROJECT_SETTINGS_PATH,
     WorkspaceDefaults,
-    WorkspaceError,
     WorkspaceManager,
     readLocalSettings,
     readProjectSettings,
@@ -78,17 +99,22 @@ from .trust import (
 __all__ = [
     # context
     "DIRECTORY_SOURCES",
+    "SANDBOX_MODES",
     "TRUST_STATUSES",
     "WorkspaceContext",
     "WorkspaceDirectoryEntry",
     "WorkspacePermissions",
     "directory_entry",
-    # manager
+    # manager / registry
     "LOCAL_SETTINGS_PATH",
     "PROJECT_SETTINGS_PATH",
+    "WorkspaceActiveSessionError",
     "WorkspaceDefaults",
     "WorkspaceError",
     "WorkspaceManager",
+    "WorkspaceRecord",
+    "WorkspaceRegistry",
+    "WorkspaceUnknownSessionError",
     "readLocalSettings",
     "readProjectSettings",
     # paths
@@ -125,6 +151,21 @@ __all__ = [
     "getAuditStats",
     "readWorkspaceAudit",
     "recordWorkspaceAudit",
+    # files / browse
+    "MAX_DIRECTORIES",
+    "MAX_FILE_BYTES",
+    "MAX_LIST_ENTRIES",
+    "MAX_PREVIEW_BYTES",
+    "MAX_SEARCH_RESULTS",
+    "browseRoots",
+    "directoryListing",
+    "downloadTarget",
+    "listDirectory",
+    "readText",
+    "search",
+    "statFile",
+    "workspaceRoot",
+    "workspaceTree",
     # sandbox
     "NullSandbox",
     "SandboxCapabilities",
