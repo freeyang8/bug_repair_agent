@@ -116,6 +116,7 @@ def test_expose_all_tools_within_budget(tmp_path):
         "Bash",
         "TaskOutput",
         "TaskStop",
+        "Task",
         "TaskCreate",
         "TaskGet",
         "TaskList",
@@ -129,7 +130,7 @@ def test_expose_respects_budget(tmp_path):
     runtime = _runtime(tmp_path)
     exposure = runtime.expose(budget_chars=10)
     assert len(exposure.definitions) == 1  # 至少暴露一个，其余进 skipped
-    assert len(exposure.skipped) == 9
+    assert len(exposure.skipped) == 10
 
 
 def test_expose_skips_disabled(tmp_path):

@@ -21,6 +21,7 @@ from agent_graph import (  # noqa: F401 - 图节点与状态从这里重导出�
     stop_node as _graph_stop_node,
 )
 from agent_graph import build_agent_graph
+from subagent_runtime import SubagentRunner, setRunnerProvider
 from tool_runtime import build_default_runtime
 
 # ========== 1. 常量 ==========
@@ -37,6 +38,11 @@ llm = init_chat_model("deepseek:deepseek-flash", temperature=0)
 # （解析 → Schema 校验 → 输入校验 → 权限 → Hook → 执行 → 结果映射 → Transcript）。
 TOOL_RUNTIME = build_default_runtime(cwd=Path(__file__).resolve().parent)
 TOOLS = TOOL_RUNTIME.tools
+
+# 子代理执行器：Task 工具在装配完成后才能拿到 dispatcher，所以用 provider 后置注入。
+# 子代理复用同一个模型实例（测试里注入 mock 即可）。
+SUBAGENT_RUNNER = SubagentRunner(model=llm, dispatcher=TOOL_RUNTIME.dispatcher)
+setRunnerProvider(SUBAGENT_RUNNER)
 
 # ========== 4. 系统提示 ==========
 SYSTEM_PROMPT = (

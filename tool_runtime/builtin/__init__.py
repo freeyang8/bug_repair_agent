@@ -6,6 +6,7 @@ from shell_runtime.manager import ShellRuntime
 from ..permissions import PermissionManager
 from ..types import ToolDefinition
 from ..tool_profile import profile_enabled
+from .agent import TASK_TOOL_ID, build_task_tool_definition
 from .edit import EDIT_TOOL_ID, build_definition as _build_edit
 from .notebook import NOTEBOOK_TOOL_ID, build_notebook_definition
 from .read import READ_TOOL_ID, build_definition as _build_read
@@ -31,6 +32,7 @@ __all__ = [
     "BASH_TOOL_ID",
     "TASK_OUTPUT_TOOL_ID",
     "TASK_STOP_TOOL_ID",
+    "TASK_TOOL_ID",
     "TASK_CREATE_TOOL_ID",
     "TASK_LIST_TOOL_ID",
     "TASK_GET_TOOL_ID",
@@ -50,6 +52,7 @@ __all__ = [
     "build_edit_definition",
     "build_shell_definitions",
     "build_task_definitions",
+    "build_task_tool_definition",
     "build_search_definitions",
     "build_notebook_definition",
     "build_todo_definition",
@@ -83,6 +86,8 @@ def build_builtin_definitions(
     ]
     if shell is not None:
         definitions.extend(build_shell_definitions(permissions, shell))
+    # Task 排在任务板工具之前：派发子代理属于"这一轮怎么干"，任务板是记账
+    definitions.append(build_task_tool_definition(permissions))
     definitions.extend(
         build_task_definitions(permissions, task_board or TaskBoard(), hooks)
     )

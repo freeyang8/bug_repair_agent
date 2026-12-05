@@ -318,6 +318,9 @@ def suggestRule(tool_name: str, payload: Mapping | None, context=None) -> tuple[
         text = formatRule(PermissionRule("allow", tool, target))
     elif tool in ("TaskOutput", "TaskStop"):
         text = tool
+    elif tool == "Task":
+        # 派发子代理没有"路径/命令"可收敛，只能整工具放行或不放行
+        text = "Task"
     else:
         return ()
 

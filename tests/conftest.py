@@ -141,3 +141,13 @@ def _isolated_tool_runtime():
     yield
     tool_runtime.resetForTests()
     auto_classifier.resetForTests()
+
+
+@pytest.fixture(autouse=True)
+def _isolated_subagent_runner():
+    """子代理执行器是模块级 provider：不清理会把上一个用例的模型带进下一个。"""
+    import subagent_runtime
+
+    subagent_runtime.setRunnerProvider(None)
+    yield
+    subagent_runtime.setRunnerProvider(None)

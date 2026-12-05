@@ -21,11 +21,13 @@ from .builtin import (
     READ_TOOL_ID,
     TASK_OUTPUT_TOOL_ID,
     TASK_STOP_TOOL_ID,
+    TASK_TOOL_ID,
     WRITE_TOOL_ID,
     build_builtin_definitions,
     build_edit_definition,
     build_read_definition,
     build_shell_definitions,
+    build_task_tool_definition,
     build_write_definition,
 )
 from .discovery import ToolDiscovery
@@ -217,6 +219,7 @@ __all__ = [
     "BASH_TOOL_ID",
     "TASK_OUTPUT_TOOL_ID",
     "TASK_STOP_TOOL_ID",
+    "TASK_TOOL_ID",
     "READ_TOOL_ID",
     "WRITE_TOOL_ID",
     "EDIT_TOOL_ID",
@@ -225,6 +228,7 @@ __all__ = [
     "build_write_definition",
     "build_edit_definition",
     "build_shell_definitions",
+    "build_task_tool_definition",
     # 测试辅助
     "resetForTests",
 ]
