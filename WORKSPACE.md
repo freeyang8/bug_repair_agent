@@ -108,7 +108,7 @@ restricted、permission_mode、`block_reads_outside` / `block_writes_outside`、
 | 新会话创建 | `POST /sessions` 写不可变 SessionHeader；`workspace_id` 与 `cwd` 互斥；只有显式 `workspace_id` 才 attach |
 | 新会话首次触达 | 创建上下文：读 header、套用（可信的）项目配置、落盘、写 `workspace_initialized` 审计 |
 | 后续每次调用 | `ToolRuntime.context_for_call()` 从 Manager 取快照；`/chat` 每轮先 `ensure_working_directory` |
-| 切换 cwd | 只改 `cwd`，`original_cwd` 与 `workspace_id` 不动，写 `cwd_changed` |
+| 切换 cwd | 先 dry-run 目标项目规则（坏 JSON → 拒绝），再只改 `cwd`；`original_cwd` 与 `workspace_id` 不动，写 `cwd_changed` |
 | 追加/删除目录 | 校验 → 授权 → 更新 → 落盘 + 审计 |
 | 额外写根 | runtime-only，只对当前 live session 生效；resume/fork 后需重新注册 |
 | Session 恢复 | 从 `<sessions>/<sid>.workspace.json` 读取；失效 cwd 先回原始项目，再回落默认目录；追加目录失效则剔除 |

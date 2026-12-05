@@ -128,6 +128,26 @@ def test_switching_cwd_does_not_move_workspace(client, dirs):
     assert [item["name"] for item in files["entries"]] == ["other.txt"]
 
 
+def test_bad_project_rules_block_cwd_switch_atomically(client, dirs):
+    target = dirs.root / "bad-rules"
+    target.mkdir()
+    settings = target / ".bug_repair_agent"
+    settings.mkdir()
+    (settings / "settings.json").write_text("{not json", encoding="utf-8")
+
+    session_id = client.post("/sessions", json={"cwd": str(dirs.cwd)}).json()["session_id"]
+    assert client.post(
+        f"/workspace/{session_id}/trust", json={"status": "trusted"}
+    ).status_code == 200
+    before = client.get(f"/workspace/{session_id}").json()["cwd"]
+
+    moved = client.post(f"/workspace/{session_id}/cwd", json={"path": str(target)})
+
+    assert moved.status_code == 400
+    assert moved.json()["detail"]["error_code"] == "rule_file_error"
+    assert client.get(f"/workspace/{session_id}").json()["cwd"] == before
+
+
 def test_workspace_files_read_search_and_download(client, dirs):
     session_id = client.post("/sessions", json={"cwd": str(dirs.cwd)}).json()["session_id"]
 

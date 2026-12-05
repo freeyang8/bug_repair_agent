@@ -368,6 +368,14 @@ class WorkspaceManager:
 
     # ---------------------------------------------------------- 变更
 
+    def preview_cwd(self, session_id, path) -> WorkspaceContext:
+        """只校验并构造目标快照，不落盘、不写审计；用于规则 dry-run。"""
+        ctx = self.context_for(session_id)
+        absolute, _canonical = self._require_directory(path, base=ctx.cwd, field="cwd")
+        if absolute == ctx.cwd:
+            return ctx
+        return ctx.replace(cwd=absolute)
+
     def set_cwd(self, session_id, path) -> WorkspaceContext:
         ctx = self.context_for(session_id)
         absolute, _canonical = self._require_directory(path, base=ctx.cwd, field="cwd")

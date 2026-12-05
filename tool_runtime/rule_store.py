@@ -417,6 +417,26 @@ class RuleStore:
 
     # ---------------------------------------------------------- 加载 / 合并
 
+    def validate(self, context=None, *, session_id=None) -> None:
+        """dry-run：只解析目标目录的规则文件，不写回 PermissionManager。
+
+        cwd 切换必须先跑这一步：目标项目规则文件损坏时拒绝切换，
+        避免"目录已换、规则没换"的半更新状态。
+        """
+        cwd, trust_status = self._context_values(context)
+        self._load_user_file(session_id)
+        self._load_settings_layer(
+            "project", cwd, trust_status, session_id, path_hint=(".bug_repair_agent", "settings.json")
+        )
+        self._load_settings_layer(
+            "local",
+            cwd,
+            trust_status,
+            session_id,
+            path_hint=(".bug_repair_agent", "settings.local.json"),
+        )
+        self._load_cli(session_id)
+
     def reload(self, context=None, *, session_id=None) -> dict:
         """重新读取各来源并写回 `PermissionManager.rules`。
 

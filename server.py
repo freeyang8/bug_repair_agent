@@ -978,6 +978,16 @@ def workspace_set_cwd(session_id: str, req: CwdRequest):
     manager = _workspace_manager()
     with _locks[session_id]:
         try:
+            preview = manager.preview_cwd(session_id, req.path)
+        except workspace.WorkspaceError as error:
+            _raise_workspace_error(error)
+        # 目标项目规则文件损坏时必须在 cwd 落盘前拒绝
+        if RULE_STORE is not None:
+            try:
+                RULE_STORE.validate(preview, session_id=session_id)
+            except RuleFileError as error:
+                _raise_rule_file_error(error)
+        try:
             manager.set_cwd(session_id, req.path)
         except workspace.WorkspaceError as error:
             _raise_workspace_error(error)

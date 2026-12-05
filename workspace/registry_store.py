@@ -78,7 +78,14 @@ class WorkspaceStore:
         workspaces = raw.get("workspaces")
         if not isinstance(workspaces, dict):
             raise WorkspaceCorruptionError(f"{path}: 'workspaces' must be an object")
-        return {str(key): value for key, value in workspaces.items() if isinstance(value, dict)}
+        records: dict[str, dict] = {}
+        for key, value in workspaces.items():
+            if not isinstance(value, dict):
+                raise WorkspaceCorruptionError(
+                    f"{path}: workspace {key!r} must be an object"
+                )
+            records[str(key)] = value
+        return records
 
     def _loadState(self) -> dict:
         path = self.statePath()

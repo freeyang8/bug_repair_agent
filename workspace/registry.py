@@ -28,7 +28,7 @@ from .paths import (
     fully_qualified_path,
     realpath_normalize,
 )
-from .registry_store import WorkspaceStore, initialState
+from .registry_store import WorkspaceCorruptionError, WorkspaceStore, initialState
 
 SORT_ORDERS = ("default",)
 
@@ -610,7 +610,10 @@ class WorkspaceRegistry:
             self.initialize()
 
     def _load(self) -> tuple[dict[str, WorkspaceRecord], dict]:
-        raw_records, state = self._store.load()
+        try:
+            raw_records, state = self._store.load()
+        except WorkspaceCorruptionError as exc:
+            raise WorkspaceError(str(exc), code="registry_corrupt") from exc
         records: dict[str, WorkspaceRecord] = {}
         for workspace_id, payload in raw_records.items():
             records[str(workspace_id)] = WorkspaceRecord.from_dict(payload)
