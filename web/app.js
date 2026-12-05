@@ -357,10 +357,9 @@
 
   async function loadSessions() {
     try {
-      const query = state.activeWorkspaceId
-        ? `?workspace_id=${encodeURIComponent(state.activeWorkspaceId)}`
-        : '';
-      const data = await api(`/sessions${query}`);
+      const data = state.activeWorkspaceId
+        ? await api(`/sessions?workspace_id=${encodeURIComponent(state.activeWorkspaceId)}`)
+        : await api('/sessions');
       state.sessions = data.sessions || [];
       const workspace = activeWorkspace();
       convSectionTitle.textContent = workspace ? workspace.title : '全部会话';
@@ -488,8 +487,10 @@
 
   async function refreshUsage(exact = false) {
     if (!state.sessionId) return;
-    const path = `/context/${encodeURIComponent(state.sessionId)}${exact ? '/count' : ''}`;
-    const data = await api(path, { method: exact ? 'POST' : 'GET' });
+    const sessionId = encodeURIComponent(state.sessionId);
+    const data = exact
+      ? await api(`/context/${sessionId}/count`, { method: 'POST' })
+      : await api(`/context/${sessionId}`);
     state.usage = data;
     renderStatus();
     if (state.panelOpen) renderPanel();
@@ -900,8 +901,9 @@
 
   async function loadBrowse(path) {
     try {
-      const query = path ? `?path=${encodeURIComponent(path)}` : '';
-      const data = await api(`/fs/list${query}`);
+      const data = path
+        ? await api(`/fs/list?path=${encodeURIComponent(path)}`)
+        : await api('/fs/list');
       state.browsePath = data.path || null;
       state.browseParent = data.parent || null;
       browsePathEl.textContent = data.path || '选择一个根目录或快捷入口';

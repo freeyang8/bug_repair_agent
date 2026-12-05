@@ -14,8 +14,10 @@ from datetime import datetime
 from pathlib import Path
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -186,6 +188,26 @@ def _raise_rule_file_error(error: RuleFileError):
 
 
 api = FastAPI(title="ReAct Agent API", lifespan=lifespan)
+
+
+@api.exception_handler(RequestValidationError)
+async def validation_exception_handler(_request: Request, exc: RequestValidationError):
+    """把 FastAPI 默认的数组错误压成前端可解析的统一结构。
+
+    前端 api() 只认 detail.message / detail.error_code；默认 422 是数组，
+    会退化成 "HTTP 422"，用户看不到具体缺了哪个字段。
+    """
+    return JSONResponse(
+        status_code=422,
+        content={
+            "detail": {
+                "error_code": "validation_error",
+                "message": "Request validation failed.",
+                "errors": jsonable_encoder(exc.errors()),
+            }
+        },
+    )
+
 
 # ========== 跨域配置 ==========
 api.add_middleware(
