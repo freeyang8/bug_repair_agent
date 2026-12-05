@@ -361,6 +361,18 @@ class WorkspaceManager:
     def writable_roots(self, session_id) -> tuple[Path, ...]:
         return self._extra_roots.get(str(session_id), ())
 
+    def bind_session(self, session_id, workspace_id) -> WorkspaceContext:
+        """Host 把会话归入 Workspace：只校验 header.cwd，不改有效目录。"""
+        if self._registry is None:
+            raise WorkspaceError("Workspace registry is not configured.", code="registry_unavailable")
+        record = self._registry.get(workspace_id)
+        if record is None:
+            raise WorkspaceError(f"Unknown workspace: {workspace_id}", code="workspace_not_found")
+        ctx = self.context_for(session_id)
+        self._registry.attach_session(str(workspace_id), str(session_id))
+        updated = ctx.replace(workspace_id=str(workspace_id))
+        return self._commit(session_id, updated)
+
     # ---------------------------------------------------------- 变更
 
     def set_cwd(self, session_id, path) -> WorkspaceContext:
