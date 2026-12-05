@@ -88,27 +88,50 @@ def _tool_errors_of(messages) -> int:
     return errors
 
 
+# 评测期间放行的命令白名单（真实会话里这些命令都走审批）。
+# 每一行都要能解释：为什么评测需要它，以及它最多能做什么。
+EVAL_ALLOW_RULES: tuple[tuple[str, str], ...] = (
+    # 仓库内的 python 脚本 / 解释器（含 `./.venv/Scripts/python.exe` 这类带路径写法）
+    ("Bash", "python*"),
+    ("Bash", "*/python*"),
+    # 直接调 pytest
+    ("Bash", "pytest*"),
+)
+
+
 def _add_python_rule():
-    """SWE-bench 里允许 agent 跑 python 测试；真实会话里这类命令走审批。"""
+    """SWE-bench 里允许 agent 跑 python 与只读测试；真实会话里这类命令走审批。
+
+    只加 allow 规则不够：`cd repo && python -m pytest tests/x.py` 的首段是 `cd`，
+    规则匹配不到，而评测没有审批通道，ask 等于直接拒绝。
+    所以同时打开 `test_runs_read_only`，让「只读测试」按只读放行。
+    """
     try:
         import agent_loop
         from tool_runtime.permissions import PermissionRule
 
-        rule = PermissionRule("allow", "Bash", "python*")
-        agent_loop.TOOL_RUNTIME.permissions.add_rule(rule)
-        return rule
+        rules = [PermissionRule("allow", tool, pattern) for tool, pattern in EVAL_ALLOW_RULES]
+        for rule in rules:
+            agent_loop.TOOL_RUNTIME.permissions.add_rule(rule)
+        agent_loop.TOOL_RUNTIME.permissions.test_runs_read_only = True
+        return rules
     except Exception as exc:  # noqa: BLE001
         print(f"[swebench] 放行 python 命令失败：{type(exc).__name__}: {exc}", file=sys.stderr)
         return None
 
 
-def _remove_python_rule(rule) -> None:
-    if rule is None:
+def _remove_python_rule(rules) -> None:
+    if not rules:
         return
     try:
         import agent_loop
 
-        agent_loop.TOOL_RUNTIME.permissions.rules.remove(rule)
+        agent_loop.TOOL_RUNTIME.permissions.test_runs_read_only = False
+        for rule in rules:
+            try:
+                agent_loop.TOOL_RUNTIME.permissions.rules.remove(rule)
+            except ValueError:
+                pass
     except Exception as exc:  # noqa: BLE001
         print(f"[swebench] 移除 python 放行规则失败：{type(exc).__name__}: {exc}", file=sys.stderr)
 
@@ -295,7 +318,7 @@ def _generate(args) -> int:
         print(f"加载 agent 失败：{type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
 
-    python_rule = _add_python_rule()
+    allow_rules = _add_python_rule()
     records: list[dict] = existing_records
     try:
         for instance in instances:
@@ -444,7 +467,7 @@ def _generate(args) -> int:
                 flush=True,
             )
     finally:
-        _remove_python_rule(python_rule)
+        _remove_python_rule(allow_rules)
         if client is not None:
             try:
                 client.flush()
