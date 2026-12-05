@@ -83,9 +83,12 @@ class ScriptedChatModel(BaseChatModel):
     calls: int = 0
     seen: list = Field(default_factory=list)
     bound: list = Field(default_factory=list)
+    # 每次 bind_tools 的工具名快照：嵌套子代理共用同一个模型实例时，用它分辨各层工具表
+    bound_history: list = Field(default_factory=list)
 
     def bind_tools(self, tools, **kwargs):
         self.bound = [tool.name for tool in tools]
+        self.bound_history.append(list(self.bound))
         return self
 
     @property
