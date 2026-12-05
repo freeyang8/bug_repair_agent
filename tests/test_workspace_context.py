@@ -117,6 +117,24 @@ def test_snapshot_roundtrip(paths):
     assert restored.additional[0].canonical_path == str(paths.extra)
 
 
+def test_workspace_identity_sandbox_and_runtime_roots(paths):
+    ctx = WorkspaceContext(
+        session_id="s1",
+        cwd=paths.cwd,
+        original_cwd=paths.root,
+        workspace_id="w1",
+        sandbox_mode="read-only",
+        extra_writable_roots=(paths.extra,),
+    )
+    assert paths.extra.resolve() in ctx.write_roots()
+
+    restored = WorkspaceContext.from_dict(ctx.to_dict())
+    assert restored.workspace_id == "w1"
+    assert restored.sandbox_mode == "read-only"
+    # 额外写根是 runtime-only，不进入持久化快照
+    assert restored.extra_writable_roots == ()
+
+
 def test_additional_directories_is_mapping(paths):
     ws = manager(paths)
     ws.add_directory("s1", paths.extra)

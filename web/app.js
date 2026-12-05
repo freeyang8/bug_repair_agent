@@ -1086,6 +1086,7 @@
     updateSend();
     input.focus();
     refreshWorkspace().catch(() => {});
+    loadWorkspaces().catch(() => {});
   }
 
   async function selectSession(sessionId) {

@@ -124,7 +124,7 @@ class WorkspaceRegistry:
                 if headers:
                     records, state = self._bootstrap(records, state, headers)
                 elif not records and not state.get("workspaceIds"):
-                    if default_directory is not None:
+                    if default_directory is not None and not self._hasSessionHistory():
                         records, state = self._createDefault(records, state, default_directory)
                     else:
                         state = {**state, "initialized": True}
@@ -146,7 +146,7 @@ class WorkspaceRegistry:
                 self.initialize(default_directory=None)
             if self._state.get("defaultWorkspaceId"):
                 return self._records.get(str(self._state["defaultWorkspaceId"]))
-            if self._state.get("workspaceIds") or self._list_headers():
+            if self._state.get("workspaceIds") or self._list_headers() or self._hasSessionHistory():
                 return None
             directory = resolve_directory() if callable(resolve_directory) else resolve_directory
             return self._createDefaultAndCommit(directory)
@@ -205,6 +205,14 @@ class WorkspaceRegistry:
             for record in self._records.values():
                 if sid in record.session_ids and self._candidateMatches(sid, record.path):
                     return record
+        return None
+
+    def workspace_id_for_session(self, session_id) -> str | None:
+        sid = str(session_id)
+        with self._lock:
+            for workspace_id, record in self._records.items():
+                if sid in record.session_ids and self._candidateMatches(sid, record.path):
+                    return workspace_id
         return None
 
     def status(self, workspace_id) -> str:
@@ -396,7 +404,11 @@ class WorkspaceRegistry:
                     pass
                 raise
             final_state = {**pending_state, "pendingMutation": None}
-            self._store.saveState(final_state)
+            try:
+                self._store.saveState(final_state)
+            except Exception:
+                # 记录已删除；marker 留在磁盘上，下次启动会完成清理。
+                pass
             self._records = records
             self._state = final_state
             return True
@@ -844,6 +856,14 @@ class WorkspaceRegistry:
         except Exception:
             return None
         return header if isinstance(header, dict) else None
+
+    def _hasSessionHistory(self) -> bool:
+        if self._session_lister is None:
+            return False
+        try:
+            return any(True for _ in self._session_lister())
+        except Exception:
+            return False
 
     def _list_headers(self) -> list[dict]:
         if self._header_provider is None:

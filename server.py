@@ -889,16 +889,17 @@ def reorder_workspace(workspace_id: str, req: WorkspaceOrderRequest):
 def attach_workspace_session(workspace_id: str, req: WorkspaceSessionRequest):
     _ensure_restored(req.session_id)
     manager = _workspace_manager()
-    try:
-        ctx = manager.bind_session(req.session_id, workspace_id)
-    except workspace.WorkspaceError as error:
-        _raise_workspace_error(error)
-    return {
-        "session_id": req.session_id,
-        "workspace_id": ctx.workspace_id,
-        "cwd": str(ctx.cwd),
-        "original_cwd": str(ctx.original_cwd),
-    }
+    with _locks[req.session_id]:
+        try:
+            ctx = manager.bind_session(req.session_id, workspace_id)
+        except workspace.WorkspaceError as error:
+            _raise_workspace_error(error)
+        return {
+            "session_id": req.session_id,
+            "workspace_id": ctx.workspace_id,
+            "cwd": str(ctx.cwd),
+            "original_cwd": str(ctx.original_cwd),
+        }
 
 
 @api.post("/sessions/{session_id}/archive")
@@ -951,102 +952,110 @@ def workspace_detail(session_id: str):
 def workspace_add_directory(session_id: str, req: AddDirectoryRequest):
     _ensure_restored(session_id)
     manager = _workspace_manager()
-    try:
-        manager.add_directory(session_id, req.path, source=(req.source or "user"))
-    except workspace.WorkspaceError as error:
-        _raise_workspace_error(error)
-    return _workspace_payload(session_id)
+    with _locks[session_id]:
+        try:
+            manager.add_directory(session_id, req.path, source=(req.source or "user"))
+        except workspace.WorkspaceError as error:
+            _raise_workspace_error(error)
+        return _workspace_payload(session_id)
 
 
 @api.delete("/workspace/{session_id}/directories")
 def workspace_remove_directory(session_id: str, path: str = Query(min_length=1)):
     _ensure_restored(session_id)
     manager = _workspace_manager()
-    try:
-        manager.remove_directory(session_id, path)
-    except workspace.WorkspaceError as error:
-        _raise_workspace_error(error)
-    return _workspace_payload(session_id)
+    with _locks[session_id]:
+        try:
+            manager.remove_directory(session_id, path)
+        except workspace.WorkspaceError as error:
+            _raise_workspace_error(error)
+        return _workspace_payload(session_id)
 
 
 @api.post("/workspace/{session_id}/cwd")
 def workspace_set_cwd(session_id: str, req: CwdRequest):
     _ensure_restored(session_id)
     manager = _workspace_manager()
-    try:
-        manager.set_cwd(session_id, req.path)
-    except workspace.WorkspaceError as error:
-        _raise_workspace_error(error)
-    try:
-        _reload_rules(session_id, strict=True)  # 新目录的项目规则随 cwd 一起切换
-    except RuleFileError as error:
-        _raise_rule_file_error(error)
-    return _workspace_payload(session_id)
+    with _locks[session_id]:
+        try:
+            manager.set_cwd(session_id, req.path)
+        except workspace.WorkspaceError as error:
+            _raise_workspace_error(error)
+        try:
+            _reload_rules(session_id, strict=True)  # 新目录的项目规则随 cwd 一起切换
+        except RuleFileError as error:
+            _raise_rule_file_error(error)
+        return _workspace_payload(session_id)
 
 
 @api.post("/workspace/{session_id}/permissions")
 def workspace_permissions(session_id: str, req: WorkspacePermissionsRequest):
     _ensure_restored(session_id)
     manager = _workspace_manager()
-    try:
-        manager.update_permissions(
-            session_id,
-            restricted=req.restricted,
-            mode=req.mode,
-            block_writes_outside=req.blockWritesOutsideWorkingDirectories,
-            block_reads_outside=req.blockFileToolReadsOutsideWorkingDirectories,
-        )
-    except workspace.WorkspaceError as error:
-        _raise_workspace_error(error)
-    return _workspace_payload(session_id)
+    with _locks[session_id]:
+        try:
+            manager.update_permissions(
+                session_id,
+                restricted=req.restricted,
+                mode=req.mode,
+                block_writes_outside=req.blockWritesOutsideWorkingDirectories,
+                block_reads_outside=req.blockFileToolReadsOutsideWorkingDirectories,
+            )
+        except workspace.WorkspaceError as error:
+            _raise_workspace_error(error)
+        return _workspace_payload(session_id)
 
 
 @api.post("/workspace/{session_id}/trust")
 def workspace_trust(session_id: str, req: TrustRequest):
     _ensure_restored(session_id)
     manager = _workspace_manager()
-    try:
-        manager.set_trust(session_id, req.status)
-    except workspace.WorkspaceError as error:
-        _raise_workspace_error(error)
-    try:
-        _reload_rules(session_id, strict=True)  # 信任状态决定项目配置是否被采纳
-    except RuleFileError as error:
-        _raise_rule_file_error(error)
-    return _workspace_payload(session_id)
+    with _locks[session_id]:
+        try:
+            manager.set_trust(session_id, req.status)
+        except workspace.WorkspaceError as error:
+            _raise_workspace_error(error)
+        try:
+            _reload_rules(session_id, strict=True)  # 信任状态决定项目配置是否被采纳
+        except RuleFileError as error:
+            _raise_rule_file_error(error)
+        return _workspace_payload(session_id)
 
 
 @api.post("/workspace/{session_id}/sandbox")
 def workspace_sandbox(session_id: str, req: SandboxModeRequest):
     _ensure_restored(session_id)
     manager = _workspace_manager()
-    try:
-        manager.update_sandbox(session_id, req.mode)
-    except workspace.WorkspaceError as error:
-        _raise_workspace_error(error)
-    return _workspace_payload(session_id)
+    with _locks[session_id]:
+        try:
+            manager.update_sandbox(session_id, req.mode)
+        except workspace.WorkspaceError as error:
+            _raise_workspace_error(error)
+        return _workspace_payload(session_id)
 
 
 @api.post("/workspace/{session_id}/writable-roots")
 def workspace_add_writable_root(session_id: str, req: WritableRootRequest):
     _ensure_restored(session_id)
     manager = _workspace_manager()
-    try:
-        manager.add_writable_root(session_id, req.path)
-    except workspace.WorkspaceError as error:
-        _raise_workspace_error(error)
-    return _workspace_payload(session_id)
+    with _locks[session_id]:
+        try:
+            manager.add_writable_root(session_id, req.path)
+        except workspace.WorkspaceError as error:
+            _raise_workspace_error(error)
+        return _workspace_payload(session_id)
 
 
 @api.delete("/workspace/{session_id}/writable-roots")
 def workspace_remove_writable_root(session_id: str, path: str = Query(min_length=1)):
     _ensure_restored(session_id)
     manager = _workspace_manager()
-    try:
-        manager.remove_writable_root(session_id, path)
-    except workspace.WorkspaceError as error:
-        _raise_workspace_error(error)
-    return _workspace_payload(session_id)
+    with _locks[session_id]:
+        try:
+            manager.remove_writable_root(session_id, path)
+        except workspace.WorkspaceError as error:
+            _raise_workspace_error(error)
+        return _workspace_payload(session_id)
 
 
 # ========== 工作区文件视图（只读） ==========

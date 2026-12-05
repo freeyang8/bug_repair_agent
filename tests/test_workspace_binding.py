@@ -50,9 +50,11 @@ def test_header_is_created_and_never_changes(env):
     assert env.manager.context_for("s1").original_cwd == env.project.resolve()
 
 
-def test_session_binds_to_workspace_by_header_cwd(env):
-    ctx = env.manager.context_for("s1")
+def test_session_binds_only_when_explicitly_attached(env):
+    unbound = env.manager.context_for("s1")
+    assert unbound.workspace_id == ""
 
+    ctx = env.manager.bind_session("s1", env.workspace_id)
     assert ctx.workspace_id == env.workspace_id
     assert env.registry.session_ids(env.workspace_id) == ["s1"]
 
@@ -69,7 +71,7 @@ def test_ungrouped_session_when_no_workspace_matches(env, tmp_path):
 
 
 def test_effective_cwd_does_not_move_workspace_membership(env):
-    env.manager.context_for("s1")
+    env.manager.bind_session("s1", env.workspace_id)
     env.manager.set_cwd("s1", env.other)
 
     ctx = env.manager.context_for("s1")
@@ -80,7 +82,7 @@ def test_effective_cwd_does_not_move_workspace_membership(env):
 
 
 def test_reset_restores_original_project(env):
-    env.manager.context_for("s1")
+    env.manager.bind_session("s1", env.workspace_id)
     env.manager.set_cwd("s1", env.other)
     env.manager.add_writable_root("s1", env.other)
 
@@ -139,7 +141,7 @@ def test_sandbox_mode_validation_and_persistence(env):
 
 
 def test_describe_reports_workspace_and_original_project(env):
-    env.manager.context_for("s1")
+    env.manager.bind_session("s1", env.workspace_id)
     env.manager.set_cwd("s1", env.other)
 
     data = env.manager.describe("s1")

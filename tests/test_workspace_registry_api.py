@@ -106,6 +106,12 @@ def test_workspace_and_cwd_are_mutually_exclusive(client):
     assert response.status_code == 400
 
 
+def test_cwd_only_session_is_ungrouped_even_if_path_matches(client, dirs):
+    created = client.post("/sessions", json={"cwd": str(dirs.cwd)})
+    assert created.status_code == 200
+    assert created.json()["workspace_id"] == ""
+
+
 def test_switching_cwd_does_not_move_workspace(client, dirs):
     workspace_id = _default_workspace(client)["id"]
     session_id = client.post("/sessions", json={"workspace_id": workspace_id}).json()["session_id"]

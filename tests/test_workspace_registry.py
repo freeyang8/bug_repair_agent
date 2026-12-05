@@ -85,6 +85,21 @@ def test_duplicate_canonical_path_returns_existing(env):
     assert len(env.registry.list()) == 1
 
 
+def test_readd_same_path_does_not_reclaim_old_sessions(env):
+    _write_header("s1", env.project)
+    first = env.registry.create(env.project)
+    first_id = env.registry.stateSnapshot()["workspaceIds"][0]
+    env.registry.attach_session(first_id, "s1")
+    env.registry.delete(first_id)
+
+    second = env.registry.create(env.project)
+    second_id = env.registry.stateSnapshot()["workspaceIds"][0]
+
+    assert second_id != first_id
+    assert env.registry.session_ids(second_id) == []
+    assert env.registry.workspace_for_session("s1") is None
+
+
 def test_delete_keeps_directory_and_sessions(env):
     record = env.registry.create(env.project)
     workspace_id = env.registry.stateSnapshot()["workspaceIds"][0]
@@ -176,6 +191,18 @@ def test_initialize_default_only_when_empty(env):
 def test_initialize_default_skips_when_session_exists(env):
     _write_header("s1", env.project)
     assert env.registry.initializeDefault(lambda: env.tmp / "default") is None
+
+
+def test_default_is_not_created_when_legacy_session_exists(env):
+    registry = WorkspaceRegistry(
+        store=WorkspaceStore(directory=env.tmp / "legacy"),
+        header_provider=lambda _sid: None,
+        session_lister=lambda: ["legacy-session"],
+    )
+    registry.initialize(default_directory=env.tmp / "default")
+
+    assert registry.list() == []
+    assert not (env.tmp / "default").exists()
 
 
 def test_rename_and_reorder(env):

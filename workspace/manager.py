@@ -181,8 +181,9 @@ class WorkspaceManager:
                 for path in directory.glob("*.workspace.json"):
                     ids.add(path.name[: -len(".workspace.json")])
                 for path in directory.glob("*.json"):
-                    if not path.name.endswith(".workspace.json"):
-                        ids.add(path.stem)
+                    if path.name.endswith(".workspace.json") or path.name.endswith(".header.json"):
+                        continue
+                    ids.add(path.stem)
         except Exception:
             pass
         return sorted(ids)
@@ -191,33 +192,25 @@ class WorkspaceManager:
         return headers.ensure(str(session_id), str(original_cwd))
 
     def _bindWorkspace(self, session_id: str, ctx: WorkspaceContext) -> WorkspaceContext:
-        """把会话绑定到 canonical 原始目录对应的 Workspace；找不到就是未分组。"""
+        """只读取已持久化的归属，不按路径自动 attach。
+
+        DSH 语义：session 属于哪个 workspace 是创建/显式 attach 时写入的账户，
+        不是每次按 cwd 重新推断。否则删除 workspace 后重新添加同一目录，
+        旧会话会被自动收回新 workspace（参考实现明确不会）。
+        """
         registry = self._registry
         if registry is None:
             return ctx
         try:
-            header = headers.read(session_id) or self._ensureHeader(session_id, ctx.original_cwd)
-            original = expand_path(header.get("cwd") or ctx.original_cwd)
-            workspace_id = registry.id_for_path(original)
+            workspace_id = ctx.workspace_id or ""
             if workspace_id:
-                try:
-                    registry.attach_session(workspace_id, session_id)
-                except WorkspaceError as exc:
-                    audit.recordWorkspaceAudit(
-                        session_id,
-                        "workspace_bind_failed",
-                        decision="deny",
-                        reason=exc.code,
-                        canonical_path=str(canonical_path(original)),
-                    )
-                    if ctx.workspace_id != workspace_id:
-                        workspace_id = None
-            elif ctx.workspace_id:
-                record = registry.get(ctx.workspace_id)
-                if record is None:
-                    workspace_id = None
-            return ctx.replace(workspace_id=workspace_id or "")
-        except Exception as exc:  # noqa: BLE001 - 绑定失败不能挡住会话
+                record = registry.get(workspace_id)
+                if record is None or session_id not in registry.session_ids(workspace_id):
+                    workspace_id = ""
+            if not workspace_id:
+                workspace_id = registry.workspace_id_for_session(session_id) or ""
+            return ctx.replace(workspace_id=workspace_id)
+        except Exception as exc:  # noqa: BLE001 - 绑定读取失败不能挡住会话
             audit.recordWorkspaceAudit(
                 session_id,
                 "workspace_bind_failed",

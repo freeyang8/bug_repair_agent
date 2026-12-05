@@ -488,13 +488,6 @@ class PermissionManager:
         sandbox_mode = getattr(context, "sandbox_mode", "workspace-write")
         decision_reason = analysis.reason
 
-        danger = catastrophicCommand(analysis.command)
-        if danger is not None:
-            return PermissionResult.deny(
-                f"Refusing to run a destructive command ({danger}): {analysis.head}",
-                reason="dangerous_command",
-            )
-
         def finish(result: PermissionResult) -> PermissionResult:
             if result.needs_approval and context.permission_mode == "auto":
                 result = self._autoDecide(result, context, name, analysis.head, "command")
@@ -505,6 +498,15 @@ class PermissionManager:
                 )
             self._auditCommand(result, context, name, analysis)
             return result
+
+        danger = catastrophicCommand(analysis.command)
+        if danger is not None:
+            return finish(
+                PermissionResult.deny(
+                    f"Refusing to run a destructive command ({danger}): {analysis.head}",
+                    reason="dangerous_command",
+                )
+            )
 
         rule = self._match_command_rule("deny", name, aliases, analysis.command, context.session_id)
         if rule is not None:
