@@ -36,6 +36,9 @@ class ToolContext:
     block_reads_outside: bool = False
     block_writes_outside: bool = False
     workspace: Any = None
+    workspace_id: str = ""
+    sandbox_mode: str = "workspace-write"
+    extra_writable_roots: tuple[Path, ...] = ()
 
     def __post_init__(self) -> None:
         self.cwd = Path(self.cwd).expanduser().absolute()
@@ -46,9 +49,16 @@ class ToolContext:
             self.original_cwd = Path(self.original_cwd).expanduser().absolute()
         if self.permission_mode not in PERMISSION_MODES:
             raise ValueError(f"unknown permission mode: {self.permission_mode!r}")
+        self.extra_writable_roots = tuple(
+            Path(item).expanduser().absolute() for item in self.extra_writable_roots
+        )
 
     def roots(self) -> tuple[Path, ...]:
         return (self.cwd, *self.additional_working_directories)
+
+    def write_roots(self) -> tuple[Path, ...]:
+        """写边界 = 工作根 + 运行时额外写根。"""
+        return (*self.roots(), *self.extra_writable_roots)
 
     @property
     def is_plan_mode(self) -> bool:

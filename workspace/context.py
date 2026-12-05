@@ -18,6 +18,7 @@ from .paths import canonical_path, expand_path
 
 TRUST_STATUSES = ("trusted", "untrusted", "unknown")
 DIRECTORY_SOURCES = ("cli", "user", "session")
+SANDBOX_MODES = ("read-only", "workspace-write", "danger-full-access")
 
 
 def _now() -> float:
@@ -107,20 +108,37 @@ class WorkspaceContext:
     trust_status: str = "unknown"
     permissions: WorkspacePermissions = field(default_factory=WorkspacePermissions)
     task_id: str | None = None
+    # 所属 WorkspaceRecord id；空串表示未分组
+    workspace_id: str = ""
+    # 沙箱模式：read-only / workspace-write / danger-full-access
+    sandbox_mode: str = "workspace-write"
+    # 仅运行时生效的额外写根；不落盘，resume/fork 后需要重新注册
+    extra_writable_roots: tuple[Path, ...] = ()
     created_at: float = field(default_factory=_now)
     updated_at: float = field(default_factory=_now)
 
     def __post_init__(self) -> None:
         if self.trust_status not in TRUST_STATUSES:
             raise ValueError(f"unknown trust status: {self.trust_status!r}")
+        if self.sandbox_mode not in SANDBOX_MODES:
+            raise ValueError(f"unknown sandbox mode: {self.sandbox_mode!r}")
         object.__setattr__(self, "cwd", Path(self.cwd))
         object.__setattr__(self, "original_cwd", Path(self.original_cwd))
+        object.__setattr__(
+            self,
+            "extra_writable_roots",
+            tuple(expand_path(item) for item in self.extra_writable_roots),
+        )
 
     # ---------------------------------------------------------- 视图
 
     def roots(self) -> tuple[Path, ...]:
         """工作根集合 = cwd + 追加目录（顺序稳定，cwd 永远在第一位）。"""
         return (self.cwd, *[Path(entry.canonical_path) for entry in self.additional])
+
+    def write_roots(self) -> tuple[Path, ...]:
+        """写根 = 工作根 + 运行时额外写根。"""
+        return (*self.roots(), *self.extra_writable_roots)
 
     def root_strings(self) -> list[str]:
         return [str(root) for root in self.roots()]
@@ -151,9 +169,11 @@ class WorkspaceContext:
             "taskId": self.task_id,
             "cwd": str(self.cwd),
             "originalCwd": str(self.original_cwd),
+            "workspaceId": self.workspace_id,
             "additionalWorkingDirectories": [entry.to_dict() for entry in self.additional],
             "restricted": self.restricted,
             "trustStatus": self.trust_status,
+            "sandboxMode": self.sandbox_mode,
             "permissions": self.permissions.to_dict(),
             "createdAt": self.created_at,
             "updatedAt": self.updated_at,
@@ -178,6 +198,8 @@ class WorkspaceContext:
             trust_status=str(data.get("trustStatus") or "unknown"),
             permissions=WorkspacePermissions.from_dict(data.get("permissions")),
             task_id=data.get("taskId"),
+            workspace_id=str(data.get("workspaceId") or ""),
+            sandbox_mode=str(data.get("sandboxMode") or "workspace-write"),
             created_at=float(data.get("createdAt") or _now()),
             updated_at=float(data.get("updatedAt") or _now()),
         )

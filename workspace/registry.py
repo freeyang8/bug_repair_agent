@@ -180,6 +180,18 @@ class WorkspaceRegistry:
     def resolveByPath(self, path) -> WorkspaceRecord | None:
         return self.find_by_path(path)
 
+    def id_for_path(self, path) -> str | None:
+        try:
+            canonical = realpath_normalize(path)
+        except (ValueError, OSError):
+            return None
+        key = _pathKey(canonical)
+        with self._lock:
+            for workspace_id, record in self._records.items():
+                if _pathKey(record.path) == key:
+                    return workspace_id
+        return None
+
     def session_ids(self, workspace_id) -> list[str]:
         with self._lock:
             record = self._records.get(str(workspace_id))

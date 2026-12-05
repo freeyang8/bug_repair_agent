@@ -79,6 +79,9 @@ class ToolRuntime:
             block_reads_outside=context.permissions.block_file_tool_reads_outside_working_directories,
             block_writes_outside=context.permissions.block_writes_outside_working_directories,
             workspace=context,
+            workspace_id=context.workspace_id,
+            sandbox_mode=context.sandbox_mode,
+            extra_writable_roots=tuple(context.extra_writable_roots),
         )
 
     @property
