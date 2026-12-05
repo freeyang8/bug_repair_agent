@@ -30,13 +30,14 @@ TASK_DESCRIPTION = (
     "Dispatch a subagent to complete one self-contained task, and get back only its final report. "
     "子代理有独立上下文与工具集，中间过程你看不到，也无法向它追问。"
     "subagent_type: general-purpose（可读写、可执行）/ explore（只读定位事实）/ "
-    "plan（只读，产出步骤计划）。"
+    "plan（只读，产出步骤计划）。长任务用 run_in_background=true 立即拿到 task_id，"
+    "之后用 TaskOutput 读报告、TaskStop 停止。"
 )
 
 TASK_PROMPT = (
     "Task 派出去的子代理看不到当前对话：prompt 必须自带背景、目标、边界和交付格式。"
     "探索类问题用 explore，方案类问题用 plan，需要动手改代码才用 general-purpose。"
-    "同步执行会阻塞当前轮，长任务请拆小。"
+    "同步执行会阻塞当前轮；预计耗时较长时用 run_in_background=true。"
 )
 
 TASK_OUTPUT_SCHEMA = {
@@ -44,10 +45,14 @@ TASK_OUTPUT_SCHEMA = {
     "properties": {
         "subagent_type": {"type": "string"},
         "task_id": {"type": "string"},
-        "status": {"type": "string", "enum": ["completed", "max_turns", "error"]},
+        "status": {
+            "type": "string",
+            "enum": ["running", "completed", "max_turns", "killed", "error"],
+        },
         "turns": {"type": "integer"},
         "report": {"type": "string"},
         "subagent_session_id": {"type": "string"},
+        "backgrounded": {"type": "boolean"},
     },
     "required": ["subagent_type", "task_id", "status", "report"],
 }
@@ -75,6 +80,13 @@ def _inputSchema() -> dict:
             "description": {
                 "type": "string",
                 "description": "Short human-readable label (3-5 words) for logs and task lists.",
+            },
+            "run_in_background": {
+                "type": "boolean",
+                "description": (
+                    "Run the subagent in the background and return a task_id immediately. "
+                    "Read the report later with TaskOutput, or stop it with TaskStop."
+                ),
             },
         },
         "required": ["subagent_type", "prompt"],
@@ -139,12 +151,22 @@ class TaskInstance(BaseToolInstance):
             )
 
         subagent_type = str(payload.get("subagent_type") or "").strip()
+        prompt = str(payload.get("prompt") or "")
+        description = str(payload.get("description") or "")
+        if payload.get("run_in_background"):
+            from subagent_runtime.tasks import getSubagentTaskRegistry
+
+            task = getSubagentTaskRegistry().start(
+                runner, subagent_type, prompt, context, description=description
+            )
+            return ToolResult.ok(task.to_dict())
+
         try:
             run = runner.run(
                 subagent_type,
-                str(payload.get("prompt") or ""),
+                prompt,
                 context,
-                description=str(payload.get("description") or ""),
+                description=description,
             )
         except SubagentTypeError as exc:
             return ToolResult.error(exc.code, exc.message)
@@ -160,6 +182,13 @@ class TaskInstance(BaseToolInstance):
 
     def success_text(self, result: ToolResult, payload: dict) -> str:
         data = result.data or {}
+        if data.get("backgrounded"):
+            task_id = data.get("task_id")
+            return (
+                f"[{data.get('subagent_type')} · started in background · task_id={task_id}]\n"
+                f"Use TaskOutput(task_id='{task_id}') to read the report when it finishes; "
+                f"TaskStop(task_id='{task_id}') to cancel."
+            )
         header = (
             f"[{data.get('subagent_type')} · {data.get('status')} · "
             f"turns={data.get('turns')} · session={data.get('subagent_session_id')}]"
@@ -186,9 +215,9 @@ def build_task_tool_definition(permissions=None) -> ToolDefinition:
         is_read_only=lambda payload=None: False,
         is_concurrency_safe=lambda payload=None: False,
         max_result_size_chars=MAX_REPORT_CHARS,
-        backgrounding="never",
+        backgrounding="self",
         remote_execution=False,
-        deciding_input_fields=("subagent_type", "prompt"),
+        deciding_input_fields=("subagent_type", "prompt", "run_in_background"),
         priority=55,
         create=lambda context: TaskInstance(definition, context, permissions),
     )

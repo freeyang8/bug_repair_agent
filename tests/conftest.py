@@ -145,9 +145,15 @@ def _isolated_tool_runtime():
 
 @pytest.fixture(autouse=True)
 def _isolated_subagent_runner():
-    """子代理执行器是模块级 provider：不清理会把上一个用例的模型带进下一个。"""
+    """子代理执行器是模块级 provider：不清理会把上一个用例的模型带进下一个。
+
+    后台任务注册表同样逐测试复位：残留的 running 任务会跨用例串线。
+    """
     import subagent_runtime
+    from subagent_runtime import tasks as subagent_tasks
 
     subagent_runtime.setRunnerProvider(None)
+    subagent_tasks.resetForTests()
     yield
     subagent_runtime.setRunnerProvider(None)
+    subagent_tasks.resetForTests()

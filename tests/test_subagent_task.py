@@ -189,11 +189,12 @@ def test_task_tool_metadata(tmp_path):
     assert definition.registry_tool_id == "builtin.subagent.task"
     assert definition.is_read_only({}) is False
     assert definition.is_concurrency_safe({}) is False
-    assert definition.backgrounding == "never"
+    assert definition.backgrounding == "self"
     assert definition.max_result_size_chars == 20_000
     assert definition.rule_content_field == ""
     schema = definition.input_schema()
     assert schema["required"] == ["subagent_type", "prompt"]
+    assert "run_in_background" in schema["properties"]
     assert schema["properties"]["subagent_type"]["enum"] == [
         "general-purpose",
         "explore",

@@ -33,6 +33,11 @@ from .types import (
 STATUS_COMPLETED = "completed"
 STATUS_MAX_TURNS = "max_turns"
 STATUS_ERROR = "error"
+STATUS_KILLED = "killed"
+
+
+class SubagentCancelled(Exception):
+    """TaskStop 置位取消标记后，在下一次模型调用前中止子代理。"""
 
 
 @dataclass
@@ -97,6 +102,8 @@ class SubagentRunner:
         parent_context: ToolContext,
         *,
         description: str = "",
+        task_id: str | None = None,
+        cancel_event=None,
     ) -> SubagentRun:
         type_def = self.registry.get(subagent_type)
         dispatcher = self._dispatcher()
@@ -112,13 +119,14 @@ class SubagentRunner:
             )
 
         token = uuid.uuid4().hex[:8]
+        task_id = str(task_id or f"sub-{token}")
         sub_session_id = f"{parent_session}--sub-{token}"
         sub_context = self._subContext(parent_context, sub_session_id, parent_depth + 1)
 
         definitions = self._definitions(type_def, sub_context.subagent_depth)
         tools = build_runtime_tools(dispatcher, lambda: sub_context, definitions)
         graph = build_agent_graph(
-            lambda: self.model,
+            self._modelProvider(cancel_event),
             tools,
             self._promptProvider(type_def, sub_context),
             cwd_provider=lambda: str(sub_context.cwd),
@@ -150,6 +158,10 @@ class SubagentRunner:
             report = _lastReport(messages)
             if result.get("budget_exhausted"):
                 status = STATUS_MAX_TURNS
+        except SubagentCancelled as exc:
+            status = STATUS_KILLED
+            error = str(exc)
+            report = "Subagent run was cancelled by TaskStop before completion."
         except Exception as exc:  # noqa: BLE001 - 子代理失败不能拖垮父图
             status = STATUS_ERROR
             error = f"{type(exc).__name__}: {exc}"
@@ -162,7 +174,7 @@ class SubagentRunner:
 
         return SubagentRun(
             subagent_type=type_def.name,
-            task_id=f"sub-{token}",
+            task_id=task_id,
             status=status,
             turns=turns,
             report=report,
@@ -193,6 +205,16 @@ class SubagentRunner:
             # 复用 Write 已有的护栏：带这个 feature 时不许写 REPORT/SUMMARY 之类的报告文件
             features=frozenset(parent_context.features) | {"subagent"},
         )
+
+    def _modelProvider(self, cancel_event):
+        """每次思考前检查取消标记：TaskStop 后不必等当前子图自然结束。"""
+
+        def provider():
+            if cancel_event is not None and cancel_event.is_set():
+                raise SubagentCancelled("subagent cancelled by TaskStop")
+            return self.model
+
+        return provider
 
     @staticmethod
     def _promptProvider(type_def: SubagentType, context: ToolContext):
