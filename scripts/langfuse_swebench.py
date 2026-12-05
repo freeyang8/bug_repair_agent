@@ -36,10 +36,10 @@ try:
 except Exception:  # noqa: BLE001
     pass
 
-# 与七维评估保持一致：先给 Bash 命令设上限，防止后台命令卡死整轮
-os.environ.setdefault("BUG_REPAIR_AGENT_SHELL_DEFAULT_TIMEOUT_MS", "30000")
-os.environ.setdefault("BUG_REPAIR_AGENT_SHELL_MAX_TIMEOUT_MS", "60000")
-os.environ.setdefault("BUG_REPAIR_AGENT_SHELL_AUTO_BACKGROUND_TIMEOUT_MS", "30000")
+# 与 Claude Code 的默认口径对齐：前台 2 分钟、上限 10 分钟；长测试自动转后台。
+os.environ.setdefault("BUG_REPAIR_AGENT_SHELL_DEFAULT_TIMEOUT_MS", "120000")
+os.environ.setdefault("BUG_REPAIR_AGENT_SHELL_MAX_TIMEOUT_MS", "600000")
+os.environ.setdefault("BUG_REPAIR_AGENT_SHELL_AUTO_BACKGROUND_TIMEOUT_MS", "120000")
 
 from swebench_adapter import (  # noqa: E402
     DEFAULT_MODEL_NAME,
@@ -114,6 +114,9 @@ def _add_python_rule():
         for rule in rules:
             agent_loop.TOOL_RUNTIME.permissions.add_rule(rule)
         agent_loop.TOOL_RUNTIME.permissions.test_runs_read_only = True
+        # 评测没有审批通道：只读探测命令与 eval_workspace 内的临时文件删除按放行处理。
+        agent_loop.TOOL_RUNTIME.permissions.trusted_python = True
+        agent_loop.TOOL_RUNTIME.permissions.delete_allow_root = str(ROOT / "eval_workspace")
         return rules
     except Exception as exc:  # noqa: BLE001
         print(f"[swebench] 放行 python 命令失败：{type(exc).__name__}: {exc}", file=sys.stderr)
@@ -127,6 +130,8 @@ def _remove_python_rule(rules) -> None:
         import agent_loop
 
         agent_loop.TOOL_RUNTIME.permissions.test_runs_read_only = False
+        agent_loop.TOOL_RUNTIME.permissions.trusted_python = False
+        agent_loop.TOOL_RUNTIME.permissions.delete_allow_root = None
         for rule in rules:
             try:
                 agent_loop.TOOL_RUNTIME.permissions.rules.remove(rule)
@@ -294,6 +299,8 @@ def _generate(args) -> int:
     release = args.release or f"local-swebench-{run_id}"
     run_dir = OUT_DIR / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
+    # 给 agent 一个可写、可清理的临时目录（提示词会引导它把 scratch 放这里）
+    (ROOT / "eval_workspace" / "scratch").mkdir(parents=True, exist_ok=True)
 
     existing_records: list[dict] = []
     trace_map_path = run_dir / "trace_map.json"

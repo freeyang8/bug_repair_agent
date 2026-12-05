@@ -23,11 +23,12 @@ def _call(runtime, name, payload):
 
 
 def test_profile_controls_registered_tool_count(tmp_path):
-    assert len(_runtime(tmp_path, "core").registry.names()) == 10
-    assert len(_runtime(tmp_path, "search").registry.names()) == 12
-    assert len(_runtime(tmp_path, "notebook").registry.names()) == 11
-    assert len(_runtime(tmp_path, "todo").registry.names()) == 11
-    assert len(_runtime(tmp_path, "search,notebook,todo").registry.names()) == 14
+    # core 现在是 11 个：10 个原有 + Task（子代理派发常驻，不属于可选 profile）
+    assert len(_runtime(tmp_path, "core").registry.names()) == 11
+    assert len(_runtime(tmp_path, "search").registry.names()) == 13
+    assert len(_runtime(tmp_path, "notebook").registry.names()) == 12
+    assert len(_runtime(tmp_path, "todo").registry.names()) == 12
+    assert len(_runtime(tmp_path, "search,notebook,todo").registry.names()) == 15
     assert profile_enabled("search", "search,todo")
     assert not profile_enabled("notebook", "search,todo")
     assert parse_profile("all") == {"all"}

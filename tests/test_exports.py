@@ -72,11 +72,16 @@ def test_constants():
     assert "tool_exec_failed" in agent_logging.EVENTS
 
 
-def test_agent_loop_untouched():
+def test_agent_loop_stays_thin():
+    """agent_loop 只做装配：图节点实现单点在 agent_graph.py，且都不碰 agent_logging。"""
     source = (ROOT / "agent_loop.py").read_text(encoding="utf-8")
-    assert "def thought_node(state: AgentState) -> dict:" in source
-    assert "app = builder.compile(checkpointer=InMemorySaver())" in source
+    assert "app = build_agent_graph(" in source
     assert "agent_logging" not in source
+
+    graph = (ROOT / "agent_graph.py").read_text(encoding="utf-8")
+    assert "def thought_node(state: AgentState) -> dict:" in graph
+    assert "builder.compile(checkpointer=checkpointer or InMemorySaver())" in graph
+    assert "agent_logging" not in graph
 
 
 def test_session_store_untouched():

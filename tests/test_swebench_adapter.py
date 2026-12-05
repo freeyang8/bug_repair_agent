@@ -31,6 +31,8 @@ def test_prompt_contains_only_issue_and_repo():
     prompt = adapter.buildPrompt(_instance(), "eval_workspace/swebench/x/repo")
     assert "content/text vs iter_content" in prompt
     assert "eval_workspace/swebench/x/repo" in prompt
+    assert "python -m pytest" in prompt
+    assert "eval_workspace/scratch/" in prompt
     assert "SECRET_GOLD_PATCH" not in prompt
     assert "SECRET_TEST_PATCH" not in prompt
     assert "tests/test_x.py::test_x" not in prompt
@@ -260,3 +262,75 @@ def test_prepend_python_path_is_restorable(tmp_path, monkeypatch):
     assert os.environ["PATH"].split(os.pathsep)[0] == str(tmp_path)
     runner._restorePythonPath(old)
     assert os.environ["PATH"] == "C:/existing"
+
+
+# ---------------------------------------------------------------- 克隆重试 / 换行符
+
+
+def test_prepare_repo_retries_transient_clone_failures(tmp_path, monkeypatch):
+    instance = {"repo": "pallets/flask", "base_commit": "0123456789abcdef"}
+    target = tmp_path / "repo"
+    clone_calls: list[list[str]] = []
+    all_calls: list[list[str]] = []
+    sleeps: list[float] = []
+
+    def fake_run(cmd, *, env=None, timeout=600):
+        parts = [str(part) for part in cmd]
+        all_calls.append(parts)
+        if "clone" in parts:
+            clone_calls.append(parts)
+            if len(clone_calls) < 3:
+                return SimpleNamespace(
+                    returncode=1,
+                    stdout="",
+                    stderr="fatal: unable to access ... Could not resolve host: github.com",
+                )
+            target.mkdir(parents=True, exist_ok=True)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "checkout" in parts:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "rev-parse" in parts:
+            return SimpleNamespace(
+                returncode=0, stdout=instance["base_commit"] + "\n", stderr=""
+            )
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(adapter, "_run", fake_run)
+    monkeypatch.setattr(adapter.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    assert adapter.prepareRepo(instance, target) == target
+    assert len(clone_calls) == 3  # 第一轮两次尝试全失败，第二轮第一次成功
+    assert sleeps == [adapter.CLONE_RETRY_DELAY_S]
+
+    # clone / checkout 都固定 LF，避免全局 autocrlf 把工作区写成 CRLF
+    assert clone_calls[0][:5] == ["git", "-c", "core.autocrlf=false", "-c", "core.eol=lf"]
+    configs = [call for call in all_calls if "config" in call]
+    assert any(call[-2:] == ["core.autocrlf", "false"] for call in configs)
+    assert any(call[-2:] == ["core.eol", "lf"] for call in configs)
+    checkout = next(call for call in all_calls if "checkout" in call)
+    assert "core.autocrlf=false" in checkout
+
+
+def test_prepare_repo_raises_after_all_clone_retries(tmp_path, monkeypatch):
+    instance = {"repo": "pallets/flask", "base_commit": "0123456789abcdef"}
+    clone_calls: list[list[str]] = []
+
+    def fake_run(cmd, *, env=None, timeout=600):
+        parts = [str(part) for part in cmd]
+        if "clone" in parts:
+            clone_calls.append(parts)
+        return SimpleNamespace(
+            returncode=1, stdout="", stderr="Could not resolve host: github.com"
+        )
+
+    monkeypatch.setattr(adapter, "_run", fake_run)
+    monkeypatch.setattr(adapter.time, "sleep", lambda seconds: None)
+
+    try:
+        adapter.prepareRepo(instance, tmp_path / "repo")
+    except RuntimeError as exc:
+        assert "git clone 失败" in str(exc)
+    else:  # pragma: no cover - 失败路径必须抛错
+        raise AssertionError("prepareRepo should raise after all clone retries")
+
+    assert len(clone_calls) == adapter.CLONE_ROUNDS * 2

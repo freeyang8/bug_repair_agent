@@ -28,8 +28,12 @@ tool_runtime/
     ├── common.py     基类、文件类型识别、行号格式化、读后写门禁
     ├── read.py       Read
     ├── write.py      Write
-    └── edit.py       Edit
+    ├── edit.py       Edit
+    └── agent.py      Task（派发子代理，转交 subagent_runtime 执行）
 ```
+
+`subagent_runtime/`（`types.py` 类型注册表 + `runner.py` 同步执行器）与 Tool Runtime 平级：
+Task 工具只做参数校验与结果整形，真正的子会话由 runner 跑，工具调用仍回到同一个 Dispatcher。
 
 `workspace/`、`compaction/`、`token_management/`、`agent_logging/` 与 Tool Runtime 平级，互不侵入：
 Tool Runtime 只调用 `agent_logging.recordTranscript / logForDebugging / redactDeep`，
@@ -139,6 +143,13 @@ Tool Runtime 只调用 `agent_logging.recordTranscript / logForDebugging / redac
   Windows Job Object 杀树与配额
 - Bash 子进程沙箱（Windows）：srt-win 包裹（`-c "<bash> <script>"`）、三档模式
   `off/available/required`、违规回传、启动失败分类；见 `SANDBOX.md`
+- Task 子代理派发（同步）：`general-purpose / explore / plan` 三种内置类型，
+  子会话独立 `session_id`（`{parent}--sub-{token}`）与 transcript 文件、按类型过滤工具表、
+  嵌套深度上限 2；子代理的工具调用仍走同一个 Dispatcher（权限/Hook/审计照常生效），
+  父级只收到最终 report（超过 20k 字符由 ResultManager 截断）
+- Task 后台模式：`run_in_background=true` 立即返回 task_id，线程执行、report 缓冲在
+  `subagent_runtime/tasks.py` 注册表；TaskOutput 读 report、TaskStop 协作式取消；
+  完成通知经 `setSubagentNotificationProvider` 注入系统提示（取走即清空）
 
 **部分实现（接口已就位，无配套基础设施）**
 - OS Sandbox（文件工具）：只有适配接口与能力报告（`available=False`）；
@@ -148,11 +159,12 @@ Tool Runtime 只调用 `agent_logging.recordTranscript / logForDebugging / redac
 - LSP：`set_lsp_notifier()` 可注入，默认 `NullLspNotifier`；未接真实语言服务器
 - `userModified`：由权限层改写内容时置位；没有交互式编辑对话框
 - 远程执行：字段保留，`remote_execution=false`（没有远端执行器）
-- 后台执行：Bash 支持（`backgrounding="self"`）；其他工具仍为 `"never"`
+- 后台执行：Bash 与 Task 支持（`backgrounding="self"`）；其他工具仍为 `"never"`
 - TOCTOU：落盘前复查可收窄窗口，但未使用目录句柄，残余竞态未消除
 
 **未实现（本任务范围外）**
-- MCP / 插件 / Task / Agent 工具
+- MCP / 插件工具
+- 子代理级 Hook（SubagentStart / Stop）
 - Linux / macOS 的进程沙箱后端
 - memory-directory 文本检查与 stamp（项目无该机制）
 - connector / 桌面下载 / 跨机器读取限制（项目无这些集成）

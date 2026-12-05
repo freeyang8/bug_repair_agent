@@ -88,14 +88,14 @@ BASH_OUTPUT_SCHEMA = {
 }
 
 TASK_OUTPUT_DESCRIPTION = (
-    "Read the output of a background shell task page by page (1-based line offset). "
-    "读取后台任务的输出；offset 是行号，limit 默认 200。"
+    "Read the output of a background task page by page (1-based line offset). "
+    "支持后台 shell 任务与后台子代理任务；子代理结束后 text 即其最终 report。"
 )
 
 TASK_OUTPUT_INPUT_SCHEMA = {
     "type": "object",
     "properties": {
-        "task_id": {"type": "string", "description": "Task id returned by Bash."},
+        "task_id": {"type": "string", "description": "Task id returned by Bash or Task."},
         "offset": {"type": "integer", "minimum": 1, "description": "1-based line number to start from."},
         "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "Max lines."},
     },
@@ -104,8 +104,8 @@ TASK_OUTPUT_INPUT_SCHEMA = {
 }
 
 TASK_STOP_DESCRIPTION = (
-    "Stop a running background shell task (alias: KillShell / KillBash). "
-    "停止后台任务；只能停本会话的任务。"
+    "Stop a running background task (alias: KillShell / KillBash). "
+    "支持后台 shell 任务与后台子代理任务；只能停本会话的任务。"
 )
 
 TASK_STOP_INPUT_SCHEMA = {
@@ -283,13 +283,23 @@ class TaskOutputInstance(BaseToolInstance):
         return PermissionResult.allow(reason="read_only_task_output")
 
     def call(self, payload: dict, context: ToolContext, parent_message=None) -> ToolResult:
-        if self.shell is None:
-            return ToolResult.error("shell_unavailable", "Shell runtime is not configured.")
-        outcome = self.shell.output(
-            str(payload.get("task_id")),
-            offset=int(payload.get("offset") or 1),
-            limit=int(payload.get("limit") or 200),
-            session_id=str(context.session_id) if context.session_id else None,
+        task_id = str(payload.get("task_id"))
+        offset = int(payload.get("offset") or 1)
+        limit = int(payload.get("limit") or 200)
+        session_id = str(context.session_id) if context.session_id else None
+        # 先查 shell 注册表；只有"确实不存在"才回落到后台子代理注册表
+        if self.shell is not None:
+            outcome = self.shell.output(
+                task_id, offset=offset, limit=limit, session_id=session_id
+            )
+            if outcome.get("ok") or outcome.get("error_code") != "task_not_found":
+                error = _taskError(outcome)
+                return error if error is not None else ToolResult.ok(outcome)
+
+        from subagent_runtime.tasks import getSubagentTaskRegistry
+
+        outcome = getSubagentTaskRegistry().output(
+            task_id, offset=offset, limit=limit, session_id=session_id
         )
         error = _taskError(outcome)
         if error is not None:
@@ -298,6 +308,14 @@ class TaskOutputInstance(BaseToolInstance):
 
     def success_text(self, result: ToolResult, payload: dict) -> str:
         data = result.data or {}
+        if data.get("kind") == "subagent":
+            head = (
+                f"Task {data.get('task_id')} [{data.get('status')}] "
+                f"subagent={data.get('subagent_type')} turns={data.get('turns', 0)}"
+            )
+            if data.get("next_offset"):
+                head += f" · next_offset={data['next_offset']}"
+            return f"{head}\n{data.get('text') or '(empty)'}"
         head = (
             f"Task {data.get('task_id')} [{data.get('status')}] "
             f"lines {data.get('offset')}-{data.get('offset', 1) + max(0, data.get('limit', 0) - 1)} "
@@ -327,12 +345,18 @@ class TaskStopInstance(BaseToolInstance):
         return PermissionResult.allow(reason="task_control")
 
     def call(self, payload: dict, context: ToolContext, parent_message=None) -> ToolResult:
-        if self.shell is None:
-            return ToolResult.error("shell_unavailable", "Shell runtime is not configured.")
-        outcome = self.shell.stop(
-            str(payload.get("task_id")),
-            session_id=str(context.session_id) if context.session_id else None,
-        )
+        task_id = str(payload.get("task_id"))
+        session_id = str(context.session_id) if context.session_id else None
+        # 与 TaskOutput 相同：shell 优先，只有"确实不存在"才回落到子代理注册表
+        if self.shell is not None:
+            outcome = self.shell.stop(task_id, session_id=session_id)
+            if outcome.get("ok") or outcome.get("error_code") != "task_not_found":
+                error = _taskError(outcome)
+                return error if error is not None else ToolResult.ok(outcome)
+
+        from subagent_runtime.tasks import getSubagentTaskRegistry
+
+        outcome = getSubagentTaskRegistry().stop(task_id, session_id=session_id)
         error = _taskError(outcome)
         if error is not None:
             return error
@@ -340,6 +364,16 @@ class TaskStopInstance(BaseToolInstance):
 
     def success_text(self, result: ToolResult, payload: dict) -> str:
         data = result.data or {}
+        if data.get("kind") == "subagent":
+            if data.get("already_finished"):
+                return (
+                    f"Subagent task {data.get('task_id')} already finished "
+                    f"(status={data.get('status')})."
+                )
+            return (
+                f"Stop requested for subagent task {data.get('task_id')} "
+                f"(status={data.get('status')}); it exits before its next model call."
+            )
         if data.get("already_finished"):
             return f"Task {data.get('task_id')} already finished (status={data.get('status')})."
         method = data.get("treeKill", "unknown")
