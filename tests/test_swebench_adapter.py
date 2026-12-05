@@ -31,6 +31,8 @@ def test_prompt_contains_only_issue_and_repo():
     prompt = adapter.buildPrompt(_instance(), "eval_workspace/swebench/x/repo")
     assert "content/text vs iter_content" in prompt
     assert "eval_workspace/swebench/x/repo" in prompt
+    assert "python -m pytest" in prompt
+    assert "eval_workspace/scratch/" in prompt
     assert "SECRET_GOLD_PATCH" not in prompt
     assert "SECRET_TEST_PATCH" not in prompt
     assert "tests/test_x.py::test_x" not in prompt

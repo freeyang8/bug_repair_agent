@@ -86,7 +86,11 @@ def buildPrompt(instance: dict, repoRelative: str) -> str:
 2. 只改必要的源码文件，不要修改 tests/ 下的测试文件；
 3. 不要读取、创建或修改任何 benchmark 元数据（patch、test_patch、FAIL_TO_PASS、PASS_TO_PASS）；
 4. 不要联网下载依赖，也不要执行长时间运行的命令；
-5. 完成后用一句话说明改了哪些文件，不要输出完整 diff。
+5. 完成后用一句话说明改了哪些文件，不要输出完整 diff；
+6. 运行 Python/测试统一使用 PATH 中的 `python` / `python -m pytest`，不要用 `py`、`python3`
+   或其它绝对路径解释器（PATH 已指向带 pytest 的评测 venv）；
+7. 临时文件放在 `eval_workspace/scratch/`，结束前用 `rm` 清理；不要用 Write 写占位内容
+   模拟删除，也不要把临时测试文件留在仓库内。
 
 Issue:
 {instance['problem_statement']}
