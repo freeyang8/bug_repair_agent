@@ -57,6 +57,18 @@ def test_ui_has_workspace_registry_and_file_browser():
     assert ".file-preview-body" in css
 
 
+def test_ui_workspace_switcher_reflects_active_workspace():
+    js = (server.WEB_DIR / "app.js").read_text(encoding="utf-8")
+    html = (server.WEB_DIR / "index.html").read_text(encoding="utf-8")
+
+    assert 'id="workspaceBtn"' in html
+    assert 'id="workspaceLabel"' in html
+    assert "<span>bug_repair_agent</span>" not in html  # 不再硬编码默认工作区
+    assert "function updateWorkspaceLabel()" in js
+    assert "openWorkspaceMenu(" in js
+    assert "workspaceLabel.textContent" in js
+
+
 def test_ui_has_interrupt_and_progress_controls():
     js = (server.WEB_DIR / "app.js").read_text(encoding="utf-8")
     css = (server.WEB_DIR / "style.css").read_text(encoding="utf-8")

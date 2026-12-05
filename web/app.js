@@ -36,6 +36,8 @@
   const runResume = $('runResume');
   const runDismiss = $('runDismiss');
   const runEvents = $('runEvents');
+  const workspaceBtn = $('workspaceBtn');
+  const workspaceLabel = $('workspaceLabel');
 
   const BUG_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="13.2" rx="5.4" ry="6.4"></ellipse><path d="M12 7v12.4"></path><path d="M6.7 9.6 3.6 8.1M6.5 13.1H3.2M6.8 16.6 3.9 18.1M17.3 9.6l3.1-1.5M17.5 13.1h3.3M17.2 16.6l2.9 1.5"></path><path d="M9.6 5.6 8.1 3.3M14.4 5.6l1.5-2.3"></path></svg>`;
 
@@ -260,7 +262,17 @@
     return state.workspaces.find((item) => item.id === state.activeWorkspaceId) || null;
   }
 
+  function updateWorkspaceLabel() {
+    const workspace = activeWorkspace();
+    workspaceLabel.textContent = workspace ? (workspace.title || workspace.path) : '未分组';
+    workspaceBtn.title = workspace
+      ? `${workspace.path}\n点击切换工作区`
+      : '当前没有工作区，点击选择';
+    workspaceBtn.classList.toggle('is-muted', !workspace);
+  }
+
   function renderWorkspaceTree() {
+    updateWorkspaceLabel();
     workspaceTree.innerHTML = '';
     if (!state.workspaces.length) {
       const empty = document.createElement('div');
@@ -307,7 +319,16 @@
   }
 
   async function selectWorkspace(workspaceId) {
+    const previous = state.activeWorkspaceId;
     state.activeWorkspaceId = workspaceId || null;
+    if (previous !== state.activeWorkspaceId && !state.sending && !state.messages.length) {
+      // 空白页切工作区：丢弃上一个工作区里尚未发送的空会话身份
+      state.sessionId = null;
+      state.usage = null;
+      state.cost = null;
+      state.workspace = null;
+      renderStatus();
+    }
     renderWorkspaceTree();
     const workspace = activeWorkspace();
     convSectionTitle.textContent = workspace ? workspace.title : '全部会话';
@@ -774,6 +795,7 @@
 
   function openModeMenu(anchor) {
     closeModeMenu();
+    closeWorkspaceMenu();
     const menu = document.createElement('div');
     menu.className = 'mode-menu';
     menu.id = 'modeMenu';
@@ -803,6 +825,70 @@
     document.body.appendChild(menu);
     const rect = anchor.getBoundingClientRect();
     const width = 280;
+    menu.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))}px`;
+    menu.style.top = `${Math.min(rect.bottom + 6, window.innerHeight - menu.offsetHeight - 8)}px`;
+  }
+
+  function closeWorkspaceMenu() {
+    const menu = $('workspaceMenu');
+    if (menu) menu.remove();
+  }
+
+  function openWorkspaceMenu(anchor) {
+    closeWorkspaceMenu();
+    closeModeMenu();
+    const menu = document.createElement('div');
+    menu.className = 'mode-menu';
+    menu.id = 'workspaceMenu';
+    menu.style.width = '300px';
+
+    const title = document.createElement('div');
+    title.className = 'mode-menu-title';
+    title.textContent = '切换工作区';
+    menu.appendChild(title);
+
+    if (!state.workspaces.length) {
+      const empty = document.createElement('div');
+      empty.className = 'mode-menu-empty';
+      empty.textContent = '还没有工作区';
+      menu.appendChild(empty);
+    }
+
+    state.workspaces.forEach((workspace) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'mode-item' + (workspace.id === state.activeWorkspaceId ? ' is-active' : '');
+      const name = document.createElement('span');
+      name.textContent = workspace.title || workspace.path;
+      const hint = document.createElement('small');
+      hint.textContent = workspace.path;
+      btn.append(name, hint);
+      btn.addEventListener('click', () => {
+        closeWorkspaceMenu();
+        if (workspace.id !== state.activeWorkspaceId) selectWorkspace(workspace.id);
+      });
+      menu.appendChild(btn);
+    });
+
+    const divider = document.createElement('div');
+    divider.className = 'mode-menu-divider';
+    const create = document.createElement('button');
+    create.type = 'button';
+    create.className = 'mode-item';
+    const createName = document.createElement('span');
+    createName.textContent = '＋ 新建工作区';
+    const createHint = document.createElement('small');
+    createHint.textContent = '选择一个目录并加入工作区';
+    create.append(createName, createHint);
+    create.addEventListener('click', () => {
+      closeWorkspaceMenu();
+      openBrowse();
+    });
+    menu.append(divider, create);
+
+    document.body.appendChild(menu);
+    const rect = anchor.getBoundingClientRect();
+    const width = 300;
     menu.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))}px`;
     menu.style.top = `${Math.min(rect.bottom + 6, window.innerHeight - menu.offsetHeight - 8)}px`;
   }
@@ -1382,8 +1468,13 @@
     event.stopPropagation();
     openModeMenu(event.currentTarget);
   });
+  workspaceBtn.addEventListener('click', (event) => {
+    event.stopPropagation();
+    openWorkspaceMenu(event.currentTarget);
+  });
   document.addEventListener('click', (event) => {
     if (!event.target.closest('#modeMenu')) closeModeMenu();
+    if (!event.target.closest('#workspaceMenu')) closeWorkspaceMenu();
   });
   $('approvals').addEventListener('click', (event) => {
     const btn = event.target.closest('[data-decision]');
@@ -1560,6 +1651,7 @@
     if (event.key !== 'Escape') return;
     if (!browseModal.hidden) closeBrowse();
     else if (!fileModal.hidden) closeFiles();
+    else if ($('workspaceMenu')) closeWorkspaceMenu();
     else if (state.panelOpen) setPanel(false);
   });
 
