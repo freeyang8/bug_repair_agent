@@ -97,10 +97,15 @@ async def lifespan(_: FastAPI):
         TOOL_RUNTIME.workspace_manager = None
         TOOL_RUNTIME.rule_store = None
         TOOL_RUNTIME.dispatcher.approval = None
-        from agent_loop import setShellNotificationProvider, setWorkspacePromptProvider
+        from agent_loop import (
+            setShellNotificationProvider,
+            setSubagentNotificationProvider,
+            setWorkspacePromptProvider,
+        )
 
         setWorkspacePromptProvider(None)
         setShellNotificationProvider(None)
+        setSubagentNotificationProvider(None)
         WORKSPACE = None
         RULE_STORE = None
         APPROVALS = None
@@ -116,12 +121,27 @@ def _shell_notifications() -> list[dict]:
     return shell.notifications(str(session_id))
 
 
+def _subagent_notifications() -> list[dict]:
+    """后台子代理完成通知：取走即清空（一次对话里只出现一次）。"""
+    from subagent_runtime import getSubagentTaskRegistry
+
+    session_id = agent_logging.currentContext().session_id
+    if not session_id:
+        return []
+    return getSubagentTaskRegistry().notifications(str(session_id))
+
+
 def _install_workspace_prompt() -> None:
     """把工作空间说明与后台任务通知接到 agent_loop 的系统提示上（每次调用重新取值）。"""
-    from agent_loop import setShellNotificationProvider, setWorkspacePromptProvider
+    from agent_loop import (
+        setShellNotificationProvider,
+        setSubagentNotificationProvider,
+        setWorkspacePromptProvider,
+    )
 
     setWorkspacePromptProvider(_workspace_prompt)
     setShellNotificationProvider(_shell_notifications)
+    setSubagentNotificationProvider(_subagent_notifications)
 
 
 def _reload_rules(session_id: str, *, strict: bool = False) -> dict:

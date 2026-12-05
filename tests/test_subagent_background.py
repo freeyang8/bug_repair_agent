@@ -19,6 +19,10 @@ from subagent_runtime import (
 from tool_runtime import build_default_runtime
 from tool_runtime.types import ToolUse
 
+import agent_logging
+import agent_loop
+import server
+
 
 def _tool_call(call_id, name, args):
     return AIMessage(content="", tool_calls=[{"id": call_id, "name": name, "args": args}])
@@ -252,3 +256,59 @@ def test_task_output_and_stop_enforce_session_ownership(tmp_path):
     missing = _dispatch(runtime, "TaskOutput", {"task_id": "sub-nope"})
     assert missing.is_error
     assert missing.error_code == "task_not_found"
+
+
+def test_background_completion_notification_appears_in_prompt(tmp_path):
+    runtime = _runtime(tmp_path, "bg-notify")
+    child = ScriptedChatModel(script=[AIMessage(content="通知报告")])
+    setRunnerProvider(SubagentRunner(model=child, dispatcher=runtime.dispatcher))
+
+    started = _dispatch(
+        runtime,
+        "Task",
+        {
+            "subagent_type": "explore",
+            "prompt": "完成后通知",
+            "description": "notify me",
+            "run_in_background": True,
+        },
+    )
+    task_id = started.data["task_id"]
+    registry = getSubagentTaskRegistry()
+    assert _wait_until(lambda: not registry.get(task_id).running)
+
+    agent_loop.setShellNotificationProvider(None)
+    agent_loop.setSubagentNotificationProvider(lambda: registry.notifications("bg-notify"))
+    try:
+        first = agent_loop.buildSystemPrompt()
+        second = agent_loop.buildSystemPrompt()
+    finally:
+        agent_loop.setSubagentNotificationProvider(None)
+
+    assert "后台任务已完成" in first
+    assert task_id in first
+    assert "subagent=explore" in first
+    assert "后台任务已完成" not in second  # 取走即清空
+
+
+def test_server_drains_subagent_notifications(tmp_path):
+    runtime = _runtime(tmp_path, "bg-server")
+    child = ScriptedChatModel(script=[AIMessage(content="server 通知")])
+    setRunnerProvider(SubagentRunner(model=child, dispatcher=runtime.dispatcher))
+
+    started = _dispatch(
+        runtime,
+        "Task",
+        {"subagent_type": "explore", "prompt": "server 通知", "run_in_background": True},
+    )
+    task_id = started.data["task_id"]
+    registry = getSubagentTaskRegistry()
+    assert _wait_until(lambda: not registry.get(task_id).running)
+
+    with agent_logging.turnScope(agent_logging.LogContext(session_id="bg-server")):
+        notes = server._subagent_notifications()
+        again = server._subagent_notifications()
+
+    assert [note["task_id"] for note in notes] == [task_id]
+    assert notes[0]["status"] == "completed"
+    assert again == []

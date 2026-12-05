@@ -60,6 +60,7 @@ TASK_REMINDER = (
 # Workspace 段落每次模型调用现取：不写进消息历史，压缩也压不掉，模型无法自行扩大范围
 _workspace_prompt_provider = None
 _shell_notification_provider = None
+_subagent_notification_provider = None
 
 
 def setWorkspacePromptProvider(provider) -> None:
@@ -74,22 +75,38 @@ def setShellNotificationProvider(provider) -> None:
     _shell_notification_provider = provider
 
 
-def _notificationBlock() -> str:
-    if _shell_notification_provider is None:
-        return ""
+def setSubagentNotificationProvider(provider) -> None:
+    """注册"自上次取走以来完成的后台子代理"提供者；取走即清空。"""
+    global _subagent_notification_provider
+    _subagent_notification_provider = provider
+
+
+def _drainNotifications(provider) -> list[dict]:
+    if provider is None:
+        return []
     try:
-        notes = list(_shell_notification_provider() or [])
+        return list(provider() or [])
     except Exception:  # noqa: BLE001 - 通知失败不能影响对话
-        return ""
-    if not notes:
+        return []
+
+
+def _notificationBlock() -> str:
+    shell_notes = _drainNotifications(_shell_notification_provider)
+    subagent_notes = _drainNotifications(_subagent_notification_provider)
+    if not shell_notes and not subagent_notes:
         return ""
     lines = ["## 后台任务已完成"]
-    for note in notes:
+    for note in shell_notes:
         lines.append(
             f"- {note.get('task_id')} `{note.get('command', '')[:80]}` "
             f"exit={note.get('exit_code')} {note.get('duration_ms', 0)}ms"
         )
-    lines.append("用 TaskOutput 读取输出。")
+    for note in subagent_notes:
+        lines.append(
+            f"- {note.get('task_id')} subagent={note.get('subagent_type')} "
+            f"status={note.get('status')} turns={note.get('turns', 0)}"
+        )
+    lines.append("用 TaskOutput 读取输出或子代理报告。")
     return "\n".join(lines)
 
 
