@@ -22,3 +22,8 @@ eval_workspace/
 
 # srt 的本地安装（项目内，不污染 vendor 目录）
 .sandbox-runtime/
+
+# 内部执行计划与开发日志：只留在本地，不入库
+/执行计划_*.md
+/*执行计划*.md
+/实现步骤.log

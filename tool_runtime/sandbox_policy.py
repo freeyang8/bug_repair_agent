@@ -3,7 +3,7 @@
 这里**允许** import workspace（沙箱策略需要工作根与敏感路径定义）；
 `shell_runtime` 本身仍然不认识 workspace。
 
-策略依据 P0 实测收敛（见 `执行计划_Windows 沙箱.md`）：
+策略依据 P0 实测收敛（结论在本地执行计划文档，未入库）：
   - `denyRead` 在 profile 内会挂死、在 write root 外会 acl 失败
     → 只对 **write root 内部** 的敏感文件做 denyRead/denyWrite
   - profile 级凭据目录由 `windows-install` 的 profile 授权兜底（实测 .ssh/.aws 均 denied）
