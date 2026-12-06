@@ -604,6 +604,28 @@ def resume_chat(
     }
 
 
+def _historyMessage(message) -> dict:
+    """给前端的单条消息。
+
+    正文之外必须带上工具调用与结果来源的工具名：模型在调用工具的那一轮正文为空，
+    只给正文的话，界面上每一步都是空白气泡加一串无名的"工具返回"。
+    """
+    item = {"role": message.type, "content": message.content}
+    calls = getattr(message, "tool_calls", None) or []
+    if calls:
+        item["tool_calls"] = [
+            {"id": call.get("id"), "name": call.get("name"), "args": call.get("args")}
+            for call in calls
+        ]
+    call_id = getattr(message, "tool_call_id", None)
+    if call_id:
+        item["tool_call_id"] = call_id
+    name = getattr(message, "name", None)
+    if name:
+        item["name"] = name
+    return item
+
+
 @api.get("/history/{session_id}")
 def history(session_id: str):
     agent_logging.logForDebugging(
@@ -613,7 +635,7 @@ def history(session_id: str):
     msgs = agent.get_state(_config(session_id)).values.get("messages", [])
     return {
         "session_id": session_id,
-        "messages": [{"role": m.type, "content": m.content} for m in msgs],
+        "messages": [_historyMessage(m) for m in msgs],
     }
 
 

@@ -295,6 +295,7 @@ svg { display: block; }
 }
 .tool-block.is-open { max-height: none; }
 .tool-block.is-open::after { display: none; }
+.tool-call + .tool-call { margin-top: 6px; }
 
 .typing { display: inline-flex; gap: 4px; padding: 6px 0; }
 .typing i {

@@ -87,6 +87,56 @@ def test_ui_has_interrupt_and_progress_controls():
     assert "async function ensureSession()" in js
 
 
+def test_ui_shows_tool_calls_between_messages():
+    """中间步骤要看得见：每轮工具调用有卡片，返回行带工具名，空轮不留空图标行。"""
+    js = (server.WEB_DIR / "app.js").read_text(encoding="utf-8")
+    css = (server.WEB_DIR / "style.css").read_text(encoding="utf-8")
+
+    assert "function toolCallNode(" in js
+    assert "调用工具" in js
+    assert "m.tool_calls" in js  # /history 给的调用不能在映射时丢掉
+    assert "m.tool_call_id" in js
+    assert "message.toolCalls" in js
+    assert "if (!text && !calls.length) return null;" in js
+    assert "工具返回 ·" in js
+    assert ".tool-call" in css
+
+
+def test_history_keeps_tool_calls_and_tool_names(tmp_path):
+    """中间步骤不能丢：工具调用（名称 + 参数）与结果来源的工具名都要给前端。"""
+    session_id = "history-tools"
+    session_store.SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+    (session_store.SESSIONS_DIR / f"{session_id}.json").write_text(
+        json.dumps(
+            [
+                {"type": "human", "content": "修一下"},
+                {
+                    "type": "ai",
+                    "content": "",
+                    "tool_calls": [{"id": "c1", "name": "Read", "args": {"file_path": "a.py"}}],
+                },
+                {"type": "tool", "content": "ok", "tool_call_id": "c1", "name": "Read"},
+                {"type": "ai", "content": "修好了", "tool_calls": []},
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    with TestClient(server.api) as client:
+        data = client.get(f"/history/{session_id}").json()
+
+    human, call, result, final = data["messages"]
+    assert (human["role"], human["content"]) == ("human", "修一下")
+    assert call["role"] == "ai"
+    assert call["tool_calls"] == [{"id": "c1", "name": "Read", "args": {"file_path": "a.py"}}]
+    assert (result["role"], result["content"]) == ("tool", "ok")
+    assert result["name"] == "Read"
+    assert result["tool_call_id"] == "c1"
+    # 没有工具调用的消息不多出空字段
+    assert (final["role"], final["content"]) == ("ai", "修好了")
+    assert "tool_calls" not in final
+
+
 def test_sessions_lists_saved_session(tmp_path, monkeypatch):
     monkeypatch.setattr(session_store, "SESSIONS_DIR", tmp_path)
     payload = [
