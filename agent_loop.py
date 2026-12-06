@@ -205,6 +205,6 @@ app = build_agent_graph(
 if __name__ == "__main__":
     print(app.get_graph().draw_mermaid())
     config = {"configurable": {"thread_id": "local-test"}}
-    result = app.invoke({"messages": [("user", "用 Read 看一下 实现步骤.log 的内容")]}, config)
+    result = app.invoke({"messages": [("user", "用 Read 看一下 README 的内容")]}, config)
     for m in result["messages"]:
         print(f"[{m.type}] {m.content}")
