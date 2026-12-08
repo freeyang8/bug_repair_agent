@@ -23,7 +23,17 @@ eval_workspace/
 # srt 的本地安装（项目内，不污染 vendor 目录）
 .sandbox-runtime/
 
-# 内部执行计划与开发日志：只留在本地，不入库
-/执行计划_*.md
+# 内部设计文档、执行计划与开发日志：只留本地，绝不入库
+# 判断标准：写给"我自己 / 协作 agent"看的内部材料，一律不入库；
+# 面向使用者的说明只有 README.md 一个入口。
+/AGENTS.md
+/TOOL_RUNTIME.md
+/WORKSPACE.md
+/PERMISSIONS.md
+/SANDBOX.md
+/LANGFUSE.md
+/langfuse-session-tracing.md
 /*执行计划*.md
 /实现步骤.log
+/*-design.md
+/*_design.md
