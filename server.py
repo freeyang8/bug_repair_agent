@@ -112,6 +112,7 @@ async def lifespan(_: FastAPI):
             except Exception as e:  # noqa: BLE001
                 agent_logging.logError(e, source="shell")
         agent_logging.shutdownFlush()
+        agent_logging.shutdownLangfuse()
         TOOL_RUNTIME.workspace_manager = None
         TOOL_RUNTIME.rule_store = None
         TOOL_RUNTIME.dispatcher.approval = None
@@ -372,7 +373,10 @@ def _runTurn(
         ctx = agent_logging.startTurn(session_id, trace_id=x_trace_id)
         run = session_runtime.RUNS.begin(session_id, ctx.turn_id)
         progress = session_runtime.ProgressCallbackHandler(session_runtime.RUNS, session_id)
-        with agent_logging.turnScope(ctx):
+        with (
+            agent_logging.turnScope(ctx),
+            agent_logging.chatTrace(ctx, message or "", model=MODEL_NAME) as trace,
+        ):
             try:
                 if message is not None:
                     agent_logging.recordUserInput(session_id, message)
@@ -436,6 +440,7 @@ def _runTurn(
                 )
             else:
                 session_runtime.RUNS.finish(session_id, "completed")
+                trace.complete(_replyText(messages))
                 agent_logging.recordTurnEnd(
                     ctx,
                     duration_ms=duration_ms,

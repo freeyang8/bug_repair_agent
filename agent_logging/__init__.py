@@ -95,6 +95,7 @@ from .instrument import (
     recordUserInput,
     startTurn,
 )
+from .langfuse import chatTrace, isEnabled as isLangfuseEnabled, shutdown as shutdownLangfuse
 from .shutdown import shutdownFlush, startup
 
 # snake_case 别名（规范名保持不变）
@@ -193,6 +194,10 @@ __all__ = [
     "recordTurnEnd",
     "recordUserInput",
     "startTurn",
+    # Langfuse 聊天 trace
+    "chatTrace",
+    "isLangfuseEnabled",
+    "shutdownLangfuse",
     # shutdown
     "shutdownFlush",
     "startup",
