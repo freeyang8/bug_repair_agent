@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import locale
-import os
 import re
 from collections import deque
 
@@ -20,8 +19,24 @@ def stripAnsi(text: str) -> str:
     return ANSI_RE.sub("", str(text or ""))
 
 
+def _isWideCodec(encoding: str) -> bool:
+    """能否编码非 ASCII 字符；单字节西文编码（cp1252/latin-1）返回 False。
+
+    这类编码能一对一吃下任意字节而不报错，会把 GBK 内容解成 `ÖÐÎÄ` 却不抛异常，
+    所以不能放进候选链——否则永远走不到真正的 GBK 兜底。
+    """
+    try:
+        "中".encode(encoding)
+        return True
+    except (UnicodeEncodeError, LookupError):
+        return False
+
+
 def decodeOutput(raw: bytes) -> str:
-    """BOM → UTF-8 严格 → 系统首选编码 → Windows 上补一次 GBK → 带替换解码。"""
+    """BOM → UTF-8 严格 → 多字节首选编码 → GBK 兜底 → 带替换解码。
+
+    GBK 兜底与平台无关：git 等工具的中文输出在任何系统上都可能是 GBK。
+    """
     if not raw:
         return ""
     if raw.startswith(b"\xef\xbb\xbf"):
@@ -29,10 +44,11 @@ def decodeOutput(raw: bytes) -> str:
     if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
         return raw.decode("utf-16", errors="replace")
 
-    candidates = ["utf-8", locale.getpreferredencoding(False) or "utf-8"]
-    if os.name == "nt":
-        # 中文 Windows 上 git/javac 等原生程序仍可能输出 cp936
-        candidates.append("gbk")
+    candidates = ["utf-8"]
+    preferred = locale.getpreferredencoding(False) or ""
+    if preferred and _isWideCodec(preferred):
+        candidates.append(preferred)
+    candidates.append("gbk")
     for encoding in candidates:
         try:
             return raw.decode(encoding)

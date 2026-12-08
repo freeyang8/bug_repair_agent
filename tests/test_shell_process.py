@@ -1,5 +1,6 @@
 """进程层：发现、启动、退出码、stderr、环境脱敏、杀树（无 bash 时跳过）。"""
 import os
+import sys
 
 import pytest
 
@@ -54,9 +55,10 @@ def test_capabilities_are_honest():
     assert caps["sandbox"]["mode"] == "off"       # conftest 强制关闭
     assert caps["sandbox"]["available"] is False
     assert caps["quotas"]["memoryMb"] >= 0
-    assert caps["quotas"]["coversSandboxTree"] is True
+    # 覆盖沙箱进程树依赖 Windows Job Object，非 Windows 平台如实为 False
+    assert caps["quotas"]["coversSandboxTree"] is (sys.platform == "win32")
     assert "只包裹 Bash" in caps["notes"]
-    assert caps["platform"] == "win32"
+    assert caps["platform"] == sys.platform
 
 
 @requires_shell
