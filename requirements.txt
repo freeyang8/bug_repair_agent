@@ -16,3 +16,5 @@ pypdf==7.2.0
 charset-normalizer==3.5.2
 # Shell Runtime 的进程树终止（Job Object）需要，仅 Windows
 pywin32==312; sys_platform == "win32"
+# 对话窗口的真实会话追踪；未配置密钥时应用自动保持本地运行。
+langfuse==5.2.0

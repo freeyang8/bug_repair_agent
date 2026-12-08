@@ -13,7 +13,7 @@ import time
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import ToolMessage
 
-from . import config, context, redact
+from . import config, context, langfuse, redact
 from .context import LogContext
 from .debug_log import logForDebugging
 from .error_log import logError
@@ -405,7 +405,7 @@ class BoundaryCallbackHandler(BaseCallbackHandler):
 def buildRunConfig(ctx: LogContext) -> dict:
     handler = BoundaryCallbackHandler(ctx, ctx.session_id or "")
     return {
-        "callbacks": [handler],
+        "callbacks": [handler, *langfuse.currentCallbacks()],
         "tags": [f"session:{ctx.session_id}", f"turn:{ctx.turn_id}"],
         "metadata": {
             "session_id": ctx.session_id,
